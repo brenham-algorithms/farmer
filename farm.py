@@ -2,6 +2,7 @@ import argparse
 import os
 
 from config import FarmSettings, init_backtest_logger
+from core.journal import Journal
 from farm import Farmer
 
 
@@ -20,7 +21,11 @@ def main(args, overrides=None) -> None:
     if strategy_conf is None:
         raise ValueError(f"Farmer '{args.name}' not found in configuration")
 
-    farmer = Farmer(logger, strategy_conf)
+    journal = None
+    if args.journal_dir:
+        journal = Journal(os.path.join(args.journal_dir, args.name), farmer=args.name)
+
+    farmer = Farmer(logger, strategy_conf, journal=journal)
 
     farmer.start()
 

@@ -1,14 +1,21 @@
 import logging
+from typing import Optional
 
 from aggregators import ProjectXAggregator
 from api.models import StrategyConfig
+from core.journal import Journal, JournalingHandler
 from order_managers import ProjectXOrderManager
 from strategies import build_strategy
 from tickers import ProjectXTicker, RedisTicker, TickerState
 
 
 class Farmer:
-    def __init__(self, logger: logging.Logger, strategy_conf: StrategyConfig):
+    def __init__(
+        self,
+        logger: logging.Logger,
+        strategy_conf: StrategyConfig,
+        journal: Optional[Journal] = None,
+    ):
         if strategy_conf.ticker_params is None:
             raise ValueError("ticker_params must be provided in strategy_conf")
 
@@ -22,6 +29,17 @@ class Farmer:
             ).get_candles()
 
         self.strategy = build_strategy(strategy_conf, logger, self.candles)
+
+        # Strategies that write their own journal events have a journal attribute
+        self.journal = journal or Journal.null()
+        if hasattr(self.strategy, "journal"):
+            self.strategy.journal = self.journal
+
+        live_handler = self.strategy.get_live_handler()
+        self.journaling: Optional[JournalingHandler] = None
+        if self.journal.enabled:
+            self.journaling = JournalingHandler(live_handler, self.journal)
+            live_handler = self.journaling
 
         self.order_manager = None
         if (
@@ -46,14 +64,14 @@ class Farmer:
             self.ticker = ProjectXTicker(
                 logger,
                 strategy_conf.ticker_params,
-                self.strategy.get_live_handler(),
+                live_handler,
                 self.handler_state,
             )
         elif strategy_conf.ticker_params.data_source.kind == "redis":
             self.ticker = RedisTicker(
                 logger,
                 strategy_conf.ticker_params,
-                self.strategy.get_live_handler(),
+                live_handler,
                 self.handler_state,
             )
         else:
@@ -62,6 +80,16 @@ class Farmer:
             )
 
     def start(self):
+        if self.journaling:
+            data_source = self.strategy_conf.ticker_params.data_source
+            self.journaling.start(
+                strategy=self.strategy_conf.strategy_params.kind,
+                contract_id=getattr(data_source, "contract_id", None),
+                order_manager=self.order_manager is not None,
+                seeded_candles=len(self.candles),
+                params=self.strategy_conf.strategy_params.model_dump(mode="json"),
+            )
+
         if self.order_manager:
             self.order_manager.start()
 
@@ -71,6 +99,8 @@ class Farmer:
         self._shutdown()
 
     def _shutdown(self):
+        if self.journaling:
+            self.journaling.stop(self.handler_state)
         if self.order_manager and self.handler_state.position is not None:
             self.logger.info("Open position detected on shutdown — closing")
             self.order_manager.close_position()

@@ -21,7 +21,8 @@
 # order manager disabled. To trade live, run that farmer on another machine against
 # this Redis (see the redis service below).
 #
-# Farmers also write one log file per trading session to data/logs/{farmer}/{date}.log.
+# Farmers also write one log file per trading session to data/logs/{farmer}/{date}.log
+# and a JSONL journal to data/journal/{farmer}/{date}.jsonl (see core/journal.py).
 # Create data/ before the first `up`, as the user that runs compose: if Docker creates
 # it, it's owned by root and the farmers (uid 1000) can't write to it.
 #
@@ -32,8 +33,10 @@
 x-farmer: &farmer
   image: farmer
   build: .
-  # Every farmer logs to data/logs/{name}/ as well as stdout
-  entrypoint: ["python", "farm.py", "--log-dir", "/app/data/logs"]
+  # Every farmer logs to data/logs/{name}/ as well as stdout, and writes structured
+  # events (fills, trades, session summaries) to data/journal/{name}/{date}.jsonl
+  entrypoint:
+    ["python", "farm.py", "--log-dir", "/app/data/logs", "--journal-dir", "/app/data/journal"]
   volumes:
     - ./config.yaml:/app/config.yaml:ro
     - ./data:/app/data

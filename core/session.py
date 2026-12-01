@@ -28,3 +28,11 @@ def trade_date(t: datetime) -> date:
         d += timedelta(days=7 - d.weekday())
 
     return d
+
+
+def session_open(d: date) -> datetime:
+    """
+    When the session for trade date d opens: 17:00 CT the calendar day before (Sunday
+    for Monday). Ignores holiday schedules.
+    """
+    return datetime.combine(d - timedelta(days=1), SESSION_OPEN, tzinfo=CHICAGO)
