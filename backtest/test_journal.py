@@ -6,7 +6,13 @@ from typing import Any, Callable, Dict, List
 
 import pytest
 
-from core.journal import Journal, JournalingHandler, _diff, _exit_price
+from core.journal import (
+    Journal,
+    JournalingHandler,
+    _diff,
+    _exit_price,
+    _PositionSnapshot,
+)
 from core.session import CHICAGO, session_open
 from core.types import Entry, Position, Tick
 from tickers import TickerState
@@ -272,6 +278,56 @@ def test_null_journal_and_handler_errors_dont_break_trading(tmp_path: Path) -> N
     journal.record = None  # type: ignore[assignment,method-assign]
     wrapper(tick(0, 100.0), LOG, state)  # journaling fails, the handler still ran
     assert state.position is not None
+
+
+def test_snapshot_holds_the_position_object() -> None:
+    # The snapshot holds the Position itself, so a replacement is a new object even if
+    # CPython would otherwise reuse the old one's address for it
+    position = Position(
+        timestamp=T0,
+        direction="LONG",
+        entries=[Entry(price=100.0, size=1)],
+        tick_size=TICK_SIZE,
+        tick_value=TICK_VALUE,
+    )
+    snap = _PositionSnapshot.of(position)
+    assert snap is not None and snap.position is position
+
+
+def test_failures_around_the_handler_dont_skip_it(tmp_path: Path) -> None:
+    journal = Journal(str(tmp_path), farmer="test_farmer")
+    calls: List[int] = []
+
+    def handler(t: Tick, logger: logging.Logger, state: TickerState) -> None:
+        calls.append(len(calls))
+
+    wrapper = JournalingHandler(handler, journal, now=lambda: T0 - timedelta(days=2))
+    state = TickerState(strategy=None)  # type: ignore[arg-type]
+    wrapper(tick(0, 100.0), LOG, state)
+
+    # The session_summary write at rollover fails: the handler still runs on that
+    # tick, and the new session is started so the write isn't retried every tick
+    record = journal.record
+
+    def failing(type: str, *args: Any, **kwargs: Any) -> None:
+        if type == "session_summary":
+            raise OSError("disk full")
+        record(type, *args, **kwargs)
+
+    journal.record = failing  # type: ignore[method-assign]
+    tuesday = datetime(2026, 11, 23, 17, 0, tzinfo=CHICAGO)
+    wrapper(tick(0, 100.0, start=tuesday), LOG, state)
+    wrapper(tick(1, 100.0, start=tuesday), LOG, state)
+    assert calls == [0, 1, 2]
+    assert wrapper.session is not None
+    assert wrapper.session.trade_date == date(2026, 11, 24)
+    assert wrapper.session.ticks == 2
+
+    # Anything else failing before the handler: the handler still runs
+    wrapper.session = None
+    wrapper._roll = None  # type: ignore[assignment,method-assign]
+    wrapper(tick(2, 100.0, start=tuesday), LOG, state)
+    assert calls == [0, 1, 2, 3]
 
 
 def test_nan_written_as_null(tmp_path: Path) -> None:

@@ -110,7 +110,12 @@ Entries = List[Tuple[float, int]]
 
 @dataclass
 class _PositionSnapshot:
-    obj_id: int
+    # The Position object itself, used only to tell whether the handler changed the
+    # existing position or replaced it with a new one. Holding the reference (rather
+    # than its id()) keeps the object alive until the before/after comparison is done,
+    # so a new Position created on the same tick can never reuse its memory address
+    # and be mistaken for it.
+    position: Position = field(repr=False, compare=False)
     direction: str
     entries: Entries
     tick_size: float
@@ -121,7 +126,7 @@ class _PositionSnapshot:
         if position is None or not position.entries:
             return None
         return cls(
-            obj_id=id(position),
+            position=position,
             direction=position.direction,
             entries=[(e.price, e.size) for e in position.entries],
             tick_size=position.tick_size,
@@ -275,40 +280,61 @@ class JournalingHandler:
     # Per tick
 
     def __call__(self, tick: Tick, logger: logging.Logger, state: "TickerState"):
-        self._roll(tick, state)
-        assert self.session is not None
-        self.session.on_tick(tick.t)
-
-        before = _PositionSnapshot.of(state.position)
-        pnl_before = state.total_pnl
+        # Journaling must never stop the strategy, so everything the wrapper does
+        # before and after the handler is guarded, and the handler always runs. If the
+        # pre-handler step fails there is no "before" snapshot to compare against, so
+        # this tick's position changes go unjournaled (logged as an error instead).
+        before: Optional[_PositionSnapshot] = None
+        pnl_before = 0.0
+        prepared = False
+        try:
+            self._roll(tick, state, logger)
+            assert self.session is not None
+            self.session.on_tick(tick.t)
+            before = _PositionSnapshot.of(state.position)
+            pnl_before = state.total_pnl
+            prepared = True
+        except Exception:
+            logger.exception("journal: failed before running the handler")
 
         self.handler(tick, logger, state)
 
-        after = _PositionSnapshot.of(state.position)
-        pnl = round(state.total_pnl - pnl_before, 2)
-        try:
-            self._journal_changes(tick, before, after, pnl)
-        except Exception:
-            # Journaling must never stop the strategy
-            logger.exception("journal: failed to record position changes")
+        if prepared:
+            try:
+                after = _PositionSnapshot.of(state.position)
+                pnl = round(state.total_pnl - pnl_before, 2)
+                self._journal_changes(tick, before, after, pnl)
+            except Exception:
+                logger.exception("journal: failed to record position changes")
         self.last_price = tick.price
 
-    def _roll(self, tick: Tick, state: "TickerState") -> None:
+    def _roll(self, tick: Tick, state: "TickerState", logger: logging.Logger) -> None:
         d = trade_date(tick.t)
         if self.session is not None and self.session.trade_date == d:
             return
-        if self.session is not None:
-            self._write_summary(state)
+
+        # Start the new session before writing the old one's summary, so a failed
+        # write loses only that summary instead of being retried (and failing) on
+        # every tick of the new session.
+        finished = self.session
         self.session = _SessionStats(
             trade_date=d, started_mid_session=self.started_at > session_open(d)
         )
+        if finished is not None:
+            try:
+                self._write_summary(finished, state)
+            except Exception:
+                logger.exception(
+                    "journal: failed to write session_summary for %s",
+                    finished.trade_date,
+                )
 
-    def _write_summary(self, state: "TickerState") -> None:
-        assert self.session is not None and self.session.last_tick is not None
+    def _write_summary(self, session: _SessionStats, state: "TickerState") -> None:
+        assert session.last_tick is not None
         self.journal.record(
             "session_summary",
-            self.session.last_tick,
-            **self.session.as_fields(),
+            session.last_tick,
+            **session.as_fields(),
             open_position=self._open_position(state),
         )
 
@@ -345,7 +371,9 @@ class JournalingHandler:
         pnl: float,
     ) -> None:
         same = (
-            before is not None and after is not None and before.obj_id == after.obj_id
+            before is not None
+            and after is not None
+            and before.position is after.position
         )
 
         if before is not None:
