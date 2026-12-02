@@ -257,7 +257,7 @@ class JournalingHandler:
         self.next_trade_id = 1
         self.last_price: Optional[float] = None
 
-    # --- lifecycle ---
+    # Lifecycle
 
     def start(self, **fields: Any) -> None:
         self.started_at = self.now()
@@ -272,7 +272,7 @@ class JournalingHandler:
             fields["session_so_far"] = self.session.as_fields()
         self.journal.record("stop", self.now(), **fields)
 
-    # --- per tick ---
+    # Per tick
 
     def __call__(self, tick: Tick, logger: logging.Logger, state: "TickerState"):
         self._roll(tick, state)

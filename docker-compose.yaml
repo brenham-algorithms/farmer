@@ -88,7 +88,7 @@ services:
     restart: unless-stopped
     logging: *logging
 
-  # --- Farmers (each must have a matching entry in config.yaml) ---
+  # Farmers (each must have a matching entry in config.yaml)
   mnq_day_type:
     <<: *farmer
     command: ["--name", "mnq_day_type", "--level", "info"]
