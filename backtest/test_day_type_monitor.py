@@ -184,3 +184,61 @@ def test_hysteresis_keeps_the_current_label() -> None:
     assert snap is not None and 0.35 < snap.trendness < 0.40
     assert c.label(snap) == "mixed"
     assert c.label(snap, current="range") == "range"
+
+
+def test_journal_events_match_logs(tmp_path) -> None:
+    import json
+
+    from core.journal import Journal
+
+    monitor, logs = make_monitor(snapshot_minutes=30)
+    monitor.journal = Journal(str(tmp_path), farmer="mnq_day_type")
+    ticks = path(DAY1, [100.0, 100.5] * 15) + path(
+        DAY1, [100.0 + i for i in range(1, 31)], start=30
+    )
+    ticks += [tick(DAY1, 390, 160.0)]  # After 15:00: summarize
+    for t in ticks:
+        monitor.check(t)
+
+    events = [
+        json.loads(line)
+        for line in (tmp_path / f"{DAY1.isoformat()}.jsonl").read_text().splitlines()
+    ]
+    by_type: Dict[str, List[Dict[str, Any]]] = {}
+    for e in events:
+        by_type.setdefault(e["type"], []).append(e)
+
+    # One event per log line of each kind
+    log_changes = [m for m in logs.messages if "DAY TYPE" in m and "->" in m]
+    log_snaps = [
+        m
+        for m in logs.messages
+        if "DAY TYPE" in m and "->" not in m and "SUMMARY" not in m
+    ]
+    assert len(by_type["day_type_change"]) == len(log_changes) >= 1
+    assert len(by_type["day_type_snapshot"]) == len(log_snaps) >= 2
+    (summary,) = by_type["day_type_summary"]
+
+    change = by_type["day_type_change"][-1]
+    assert change["label"] == "trend up" and change["from_label"] is not None
+    assert summary["session_date"] == DAY1.isoformat()
+    assert summary["label"] == "trend up"
+    assert summary["changes"] == monitor.changes
+    for e in events:
+        assert e["trade_date"] == DAY1.isoformat()
+        assert e["farmer"] == "mnq_day_type"
+    for field in (
+        "open",
+        "last",
+        "high",
+        "low",
+        "vwap",
+        "trendness",
+        "efficiency",
+        "vwap_crosses",
+        "range",
+        "move",
+        "minutes",
+        "snapshot_t",
+    ):
+        assert field in summary

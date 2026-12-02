@@ -47,3 +47,10 @@ class FarmSettings(BaseModel):
             default=None,
             help="Also write one log file per trading session to {log-dir}/{name}/",
         )
+
+        parser.add_argument(
+            "--journal-dir",
+            type=str,
+            default=None,
+            help="Write a JSONL journal per trading session to {journal-dir}/{name}/",
+        )

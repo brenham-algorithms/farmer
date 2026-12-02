@@ -1,10 +1,12 @@
 import logging
+from dataclasses import asdict
 from datetime import date, datetime, time, timedelta
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from api.models import DayTypeMonitorParams
 from calculations.day_type import DayTypeClassifier, DayTypeSnapshot
+from core.journal import Journal
 from core.types import Signal, Tick
 from tickers import TickerState
 
@@ -55,6 +57,10 @@ class DayTypeMonitor:
         self._last_snapshot_log: Optional[datetime] = None
         self._summarized: Optional[date] = None
         self.changes: List[str] = []  # "HH:MM label" for the current session
+
+        # Structured events (day_type_change / _snapshot / _summary). The farmer sets
+        # this when journaling is on; otherwise every record() is a no-op.
+        self.journal = Journal.null()
 
         self._seed(candles)
 
@@ -108,6 +114,15 @@ class DayTypeMonitor:
             f"vwap={vwap} vwap_crosses={snap.vwap_crosses}"
         )
 
+    @staticmethod
+    def _fields(snap: DayTypeSnapshot) -> Dict[str, Any]:
+        fields = asdict(snap)
+        fields["snapshot_t"] = fields.pop("t")
+        fields["move"] = snap.last - snap.open
+        fields["range"] = snap.range
+        fields["crosses_per_hour"] = snap.crosses_per_hour
+        return fields
+
     def _on_minute(self, t: datetime, log: bool = True) -> None:
         """Re-evaluate the label at most once per minute."""
         minute = t.replace(second=0, microsecond=0)
@@ -133,6 +148,9 @@ class DayTypeMonitor:
                 self.logger.info(
                     f"[{self._ct(t)}] DAY TYPE {old} -> {snap.label} | {self._fmt(snap)}"
                 )
+                self.journal.record(
+                    "day_type_change", t, from_label=old, **self._fields(snap)
+                )
 
         if log and self.snapshot_minutes > 0:
             due = self._last_snapshot_log is None or (
@@ -143,6 +161,10 @@ class DayTypeMonitor:
                 self.logger.info(
                     f"[{self._ct(t)}] DAY TYPE {self.label} | {self._fmt(snap)}"
                 )
+                fields = self._fields(snap)
+                # The confirmed label, as logged (the raw one can be a candidate)
+                fields["raw_label"] = fields.pop("label")
+                self.journal.record("day_type_snapshot", t, label=self.label, **fields)
 
     def _summarize(self) -> None:
         s = self.classifier.session
@@ -155,6 +177,13 @@ class DayTypeMonitor:
         self.logger.info(
             f"[{s.day} close] DAY TYPE SUMMARY {snap.label} | "
             f"{self._fmt(snap)} | changes: {', '.join(self.changes) or 'none'}"
+        )
+        self.journal.record(
+            "day_type_summary",
+            snap.t,
+            session_date=s.day,
+            changes=list(self.changes),
+            **self._fields(snap),
         )
 
     def check(self, tick: Tick, **kwargs: Any) -> Signal | None:
