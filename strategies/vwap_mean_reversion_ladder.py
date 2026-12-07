@@ -1,6 +1,6 @@
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -60,6 +60,18 @@ class VwapMeanReversionLadder:
         self.tp_std_3 = params.tp_std_3
         self.tp_std_2 = params.tp_std_2
 
+        # Entry cutoff: no new positions from the cutoff until the session reset
+        self.tz = ZoneInfo("America/Chicago")
+        self.session_reset = time(
+            params.session_reset_hour, params.session_reset_minute
+        )
+        self.entry_cutoff: Optional[time] = (
+            time(params.entry_cutoff_hour, params.entry_cutoff_minute)
+            if params.entry_cutoff_hour is not None
+            else None
+        )
+        self.adds_after_cutoff = params.adds_after_cutoff
+
         # Vwap
         self.vwap = LiveVwap(
             session_reset_hour=params.session_reset_hour,
@@ -72,8 +84,25 @@ class VwapMeanReversionLadder:
         self._cooldown_until: Optional[datetime] = None
         self._paused_direction: Optional[str] = None
 
+    def entries_blocked(self, t: datetime) -> bool:
+        """True from the entry cutoff until the next session reset (wrapping past midnight)."""
+        if self.entry_cutoff is None:
+            return False
+
+        def minutes(x: time) -> int:
+            return x.hour * 60 + x.minute
+
+        local = t.astimezone(self.tz)
+        now = local.hour * 60 + local.minute + local.second / 60
+        since_cutoff = (now - minutes(self.entry_cutoff)) % 1440
+        window = (minutes(self.session_reset) - minutes(self.entry_cutoff)) % 1440
+        return since_cutoff < window
+
     def check(self, tick: Tick, **kwargs: Any) -> Signal | None:
         """Check for initial entry at entry_std_1 band."""
+        if self.entries_blocked(tick.t):
+            return None
+
         vwap_val = kwargs.get("vwap")
         std_dev = kwargs.get("std_dev")
         session_volume = kwargs.get("session_volume", 0)
@@ -112,6 +141,9 @@ class VwapMeanReversionLadder:
         Check if we should add contracts at the next ladder level.
         Returns AddSignal or None.
         """
+        if not self.adds_after_cutoff and self.entries_blocked(tick.t):
+            return None
+
         vwap_val = kwargs.get("vwap")
         std_dev = kwargs.get("std_dev")
 

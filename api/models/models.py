@@ -95,6 +95,13 @@ class VwapMeanReversionLadderParams(BaseModel):
     # Seeding behavior for vwap
     seed_vwap: bool = False
 
+    # Optional entry cutoff (America/Chicago): no new positions from this time until the
+    # next session reset. Open positions keep their exits; adds_after_cutoff controls
+    # whether they can still add ladder levels.
+    entry_cutoff_hour: Optional[int] = None
+    entry_cutoff_minute: int = 0
+    adds_after_cutoff: bool = True
+
 
 class OrbParams(BaseModel):
     tick_size: float
@@ -102,51 +109,47 @@ class OrbParams(BaseModel):
     kind: Literal["orb"] = "orb"
     precision: int = 2
 
-    # Session
-    session_reset_hour: int = 17
-    session_reset_minute: int = 0
+    # Opening range (OR): the first or_minutes of the RTH session. The defaults follow
+    # Zarattini, Barbon & Aziz (2024), "A Profitable Day Trading Strategy For The U.S.
+    # Equity Market": 5-minute OR, trade only in the direction of the OR candle (no trade
+    # on a doji), stop entry at the OR high/low, stop 10% of the 14-day ATR, exit at the close.
+    or_minutes: int = 5
+    follow_or_candle: bool = True  # False: take whichever side breaks first
 
-    # Opening range window
-    or_start_hour: int = 8
-    or_start_minute: int = 30
-    or_duration_minutes: int = 15
+    # Stop: "atr" = stop_atr_fraction x ATR(atr_days) of RTH sessions from the entry;
+    # "range" = the other side of the OR (Zarattini & Aziz 2023, QQQ)
+    stop_mode: Literal["atr", "range"] = "atr"
+    stop_atr_fraction: float = 0.10
+    atr_days: int = 14
 
-    # Range filters (in ticks)
-    min_range_ticks: int = 12
-    max_range_ticks: int = 80
+    # Optional target as a multiple of the entry-to-stop distance (the QQQ paper used 10).
+    # None holds to the time exit.
+    target_r: Optional[float] = None
 
-    # Breakout: how far past OR boundary price must go
-    breakout_ticks: int = 4
+    # Optional filter: skip the day if the OR is narrower or wider than these fractions of
+    # the ATR (not part of the papers; None disables)
+    min_or_atr: Optional[float] = None
+    max_or_atr: Optional[float] = None
 
-    # Reversion: how close to OR boundary price must return
-    reversion_ticks: int = 2
+    direction: Optional[Literal["LONG", "SHORT"]] = None  # None trades both sides
+    num_contracts: int = 1
 
-    # Max penetration: how far inside the range before attempt is cancelled
-    max_penetration_ticks: int = 4
+    # Sessions (America/Chicago). No entries at or after the flat time.
+    rth_start_hour: int = 8
+    rth_start_minute: int = 30
+    rth_end_hour: int = 15
+    rth_end_minute: int = 0
+    flat_hour: int = 14
+    flat_minute: int = 59
 
-    # Position sizing
-    num_contracts: int = 2
-    tp_contracts: int = 1  # how many to close at TP; remainder = runners
-
-    # Risk/reward as multipliers of OR range size
-    tp_range_multiplier: float = 1.0
-    risk_range_multiplier: float = 1.0
-
-    # Runner trailing stop (in ticks)
-    trail_ticks: int = 20
-
-    # Time exit
-    exit_hour: int = 15
-    exit_minute: int = 0
-
-    # Confirmation
-    attempt_seconds: int = 30
-    delta_ratio_threshold: float = 0.15
-    min_response_ticks: int = 2
-    min_attempt_volume: int = 50
-    min_absorbed_volume: int = 0
-    absorption_ticks: int = 2
-    cooldown_seconds: int = 300
+    # Data hygiene
+    skip_dates: List[str] = []  # YYYYMMDD, e.g. continuous-contract roll days
+    min_session_minutes: int = (
+        300  # Shorter sessions (half days) are left out of the ATR
+    )
+    max_open_delay_minutes: int = (
+        2  # The session's first trade must be this close to the open
+    )
 
 
 class StaticLevelBounceParams(BaseModel):
@@ -780,6 +783,47 @@ class NoiseAreaParams(BaseModel):
     max_prior_session_age_days: int = 5
 
 
+class DailyReversalParams(BaseModel):
+    tick_size: float
+    tick_value: float
+    kind: Literal["daily_reversal"] = "daily_reversal"
+    precision: int = 2
+
+    # Daily mean reversion on UTC-day bars, held for days (see strategies/docs/daily_reversal.md).
+    # "ibs" (Pagonidis 2014): IBS = (close - low) / (high - low); long below ibs_long_below,
+    # short above ibs_short_above, re-decided at every close (a one-day hold).
+    # "rsi2" (Connors & Alvarez 2008): long when close > SMA(trend_sma) and RSI(2) <
+    # rsi_long_below, exit when close > SMA(exit_sma); shorts mirror it.
+    rule: Literal["ibs", "rsi2"]
+    long_short: bool = True
+    ibs_long_below: float = 0.2
+    ibs_short_above: float = 0.8
+    rsi_long_below: float = 10.0
+    rsi_short_above: float = 90.0
+    trend_sma: int = 200
+    exit_sma: int = 5
+
+    # Protective stop, stop_atr_multiple x ATR(atr_days) from the entry, checked on every tick
+    stop_atr_multiple: float = 3.0
+    atr_days: int = 20
+
+    num_contracts: int = 1
+
+    # Bars: weekend UTC dates and bars with less than min_volume_ratio x the median volume
+    # of the last volume_lookback bars (holidays) are left out, as in the research
+    min_volume_ratio: float = 0.2
+    volume_lookback: int = 20
+
+    # Completed bars are saved here and reloaded on start (seed with seed_daily_history.py).
+    # Without it, history comes only from the seed candles.
+    history_file: Optional[str] = None
+    max_history_bars: int = 400
+
+    # On start, replay the rules over the history and enter the position they hold now
+    # (the farmer flattens on shutdown, so a restart would otherwise drop a multi-day trade)
+    resume_on_start: bool = True
+
+
 class DayTypeMonitorParams(BaseModel):
     kind: Literal["day_type_monitor"] = "day_type_monitor"
     precision: int = 2
@@ -833,6 +877,7 @@ StrategyParams = Union[
     GapFillParams,
     NoiseAreaParams,
     DayTypeMonitorParams,
+    DailyReversalParams,
 ]
 
 

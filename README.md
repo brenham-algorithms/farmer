@@ -26,7 +26,9 @@ Tick Data → Engine → Strategy → Signal → Handler → Position Management
 
 **VwapMeanReversionLadder** — Tiered entries at VWAP standard deviation bands with LIFO profit-taking. Configurable sizes per band level.
 
-**OpeningRangeBreakout** — Defines opening range from the first N minutes of the cash session. Waits for breakout, reversion to the OR boundary, and delta confirmation before entering. Partial TP with trailing stop on the runner.
+**OpeningRangeBreakout** — The published opening range breakout (Zarattini, Barbon & Aziz 2024): 5-minute opening range, a stop entry at the OR high or low in the direction of the opening candle, a stop at 10% of the 14-day ATR, and an exit at the close. One trade per day.
+
+**DailyReversal** — Published daily mean reversion for equity index futures, held for days: IBS (Pagonidis 2014) or RSI(2) with a 200-day trend filter (Connors & Alvarez 2008), on UTC-day bars with a 3×ATR stop. Keeps its bar history in a file and re-enters its position after a restart.
 
 **EmaMeanReversionConfirmed** — Enters when price is extended from the EMA and absorption/delta confirmation fires. Dynamic exit at the EMA.
 

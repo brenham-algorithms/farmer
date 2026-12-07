@@ -7,6 +7,7 @@ from core import Strategy
 from .absorption_bounce import AbsorptionBounce
 from .absorption_scanner import AbsorptionScanner
 from .absorption_scanner_with_delta import AbsorptionScannerWithDelta
+from .daily_reversal import DailyReversal
 from .day_type_monitor import DayTypeMonitor
 from .delta_scanner import DeltaScanner
 from .ema_bounce import EmaBounce
@@ -70,6 +71,8 @@ def build_strategy(
         return GapFill(logger, candles, config.strategy_params)
     elif config.strategy_params.kind == "noise_area":
         return NoiseArea(logger, candles, config.strategy_params)
+    elif config.strategy_params.kind == "daily_reversal":
+        return DailyReversal(logger, candles, config.strategy_params)
     elif config.strategy_params.kind == "day_type_monitor":
         return DayTypeMonitor(logger, candles, config.strategy_params)
     else:

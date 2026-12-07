@@ -1,38 +1,73 @@
 import logging
-from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, List, Optional
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import date, datetime, time
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from colorama import Fore
 
 from api.models import OrbParams
-from calculations.opening_range import LiveOpeningRange
 from config import log_with_color
 from core.types import Entry, Position, Signal, Tick
-from strategies.vwap_mean_reversion import BandAttempt
 from tickers import TickerState
+
+
+@dataclass
+class _Session:
+    day: date  # Chicago date
+    symbol: Optional[str]
+    open: float
+    open_valid: bool  # The first trade arrived close enough to the open
+    first_t: datetime
+    last_t: datetime
+    high: float
+    low: float
+    close: float
+
+    # Opening range, complete once a price arrives after the window
+    or_high: float
+    or_low: float
+    or_close: float
+    or_complete: bool = False
+
+    # The sides still waiting for a breakout, as (direction, level). Emptied once a trade
+    # is taken, a side breaks during seeding, or the day is skipped.
+    armed: List[Tuple[str, float]] = field(default_factory=list)
+    stop_distance: Optional[float] = None  # "atr" mode, fixed when the OR completes
+
+    @property
+    def minutes(self) -> float:
+        return (self.last_t - self.first_t).total_seconds() / 60
 
 
 class OpeningRangeBreakout:
     """
-    Opening Range Breakout with reversion confirmation.
+    Opening range breakout as published by Zarattini, Barbon & Aziz (2024), "A Profitable
+    Day Trading Strategy For The U.S. Equity Market", applied to one futures contract:
 
-    Flow:
-      1. Opening range (OR) locks after the window closes.
-      2. Price must break out beyond OR boundary by breakout_ticks.
-      3. Price must revert back to the OR boundary (within reversion_ticks).
-      4. A BandAttempt starts at the OR boundary, waiting for delta
-         confirmation of a bounce off the level.
-      5. On confirmation: enter num_contracts in the breakout direction.
+      - The opening range (OR) is the first or_minutes (5) of the RTH session.
+      - If the OR candle closed up, place a buy stop at the OR high; if it closed down, a
+        sell stop at the OR low; if it closed flat (a doji), don't trade. With
+        follow_or_candle false, both stops are placed and the first break is taken.
+      - Stop: stop_atr_fraction (10%) of the ATR(atr_days) of RTH sessions from the entry,
+        or with stop_mode "range" the other side of the OR (Zarattini & Aziz 2023, QQQ).
+      - Optional target at target_r times the risk; otherwise hold to the time exit.
+      - One trade per day. Everything is closed at flat_hour:flat_minute.
 
-    Exit:
-      - SL at risk_range_multiplier * range_size from entry.
-      - TP at tp_range_multiplier * range_size from entry.
-      - On TP hit: cut tp_contracts, remaining become the "runner."
-      - Runner has a trailing stop at trail_ticks behind high water mark.
-      - Time exit closes everything at exit_hour:exit_minute.
+    An entry is the first trade beyond the level (a stop-market order), filled at that
+    trade's price. There is no confirmation step.
 
-    One trade per session.
+    The ATR is built from the tick stream, or from seed candles (aggregation_params with
+    1-minute candles covering at least atr_days full sessions). Unseeded backtests need
+    persist_across_files: true. Half days are left out of the ATR. A day is not traded if
+    the date is in skip_dates, the session's open was not seen, or the ATR history is not
+    full yet. A continuous symbol such as MNQ.v.0 hides its rolls, so list roll days in
+    skip_dates; their true range is also taken as high - low, without the gap from the
+    prior close.
+
+    If the farmer starts mid-session, seed candles rebuild today's OR, and a breakout that
+    already happened in them uses up the day.
     """
 
     def __init__(
@@ -42,264 +77,263 @@ class OpeningRangeBreakout:
         params: OrbParams,
     ) -> None:
         self.logger = logger
+        self.tz = ZoneInfo("America/Chicago")
 
         # Core
         self.tick_size = params.tick_size
         self.tick_value = params.tick_value
         self.precision = params.precision
         self.num_contracts = params.num_contracts
-        self.tp_contracts = params.tp_contracts
 
-        # Range filters
-        self.min_range_ticks = params.min_range_ticks
-        self.max_range_ticks = params.max_range_ticks
+        # Signal
+        if params.or_minutes < 1:
+            raise ValueError("or_minutes must be at least 1")
+        self.or_minutes = params.or_minutes
+        self.follow_or_candle = params.follow_or_candle
+        self.stop_mode = params.stop_mode
+        self.stop_atr_fraction = params.stop_atr_fraction
+        self.atr_days = params.atr_days
+        self.target_r = params.target_r
+        self.min_or_atr = params.min_or_atr
+        self.max_or_atr = params.max_or_atr
+        self.direction = params.direction
 
-        # Breakout and reversion detection
-        self.breakout_ticks = params.breakout_ticks
-        self.reversion_ticks = params.reversion_ticks
-        self.max_penetration_ticks = params.max_penetration_ticks
+        # Sessions
+        self.rth_start = time(params.rth_start_hour, params.rth_start_minute)
+        self.rth_end = time(params.rth_end_hour, params.rth_end_minute)
+        self.flat_time = time(params.flat_hour, params.flat_minute)
 
-        # Risk/reward
-        self.tp_range_multiplier = params.tp_range_multiplier
-        self.risk_range_multiplier = params.risk_range_multiplier
-
-        # Runner trailing stop
-        self.trail_ticks = params.trail_ticks
-
-        # Time exit
-        self.exit_hour = params.exit_hour
-        self.exit_minute = params.exit_minute
-        self.tz = ZoneInfo("America/Chicago")
-
-        # Confirmation
-        self.attempt_seconds = params.attempt_seconds
-        self.delta_ratio_threshold = params.delta_ratio_threshold
-        self.min_response_ticks = params.min_response_ticks
-        self.min_attempt_volume = params.min_attempt_volume
-        self.min_absorbed_volume = params.min_absorbed_volume
-        self.absorption_ticks = params.absorption_ticks
-        self.cooldown_seconds = params.cooldown_seconds
-
-        # Opening range calculator
-        self.opening_range = LiveOpeningRange(
-            or_start_hour=params.or_start_hour,
-            or_start_minute=params.or_start_minute,
-            or_duration_minutes=params.or_duration_minutes,
-            session_reset_hour=params.session_reset_hour,
-            session_reset_minute=params.session_reset_minute,
-        )
+        # Data hygiene
+        self.skip_dates = {d.replace("-", "") for d in params.skip_dates}
+        self.min_session_minutes = params.min_session_minutes
+        self.max_open_delay = params.max_open_delay_minutes
 
         # State
-        self._breakout_direction: Optional[str] = None
-        self._breakout_detected: bool = False
-        self._reversion_detected: bool = False
-        self._attempt: Optional[BandAttempt] = None
-        self._traded_this_session: bool = False
-        self._last_session_key: Optional[datetime] = None
+        self._true_ranges: Deque[float] = deque(maxlen=self.atr_days)
+        self._prior: Optional[_Session] = None
+        self._current: Optional[_Session] = None
 
-    def check(self, tick: Tick, **kwargs: Any) -> Signal | None:
-        or_high = kwargs.get("or_high")
-        or_low = kwargs.get("or_low")
-        or_locked = kwargs.get("or_locked", False)
-        range_size = kwargs.get("range_size")
+        self._seed(candles)
 
-        if not or_locked or or_high is None or or_low is None or range_size is None:
-            return None
+    def _ct(self, t: datetime) -> str:
+        return t.astimezone(self.tz).strftime("%Y-%m-%d %H:%M:%S CT")
 
-        # Session reset
-        session_key = self.opening_range._session_key(tick.t)
-        if session_key != self._last_session_key:
-            self._traded_this_session = False
-            self._breakout_direction = None
-            self._breakout_detected = False
-            self._reversion_detected = False
-            self._attempt = None
-            self._last_session_key = session_key
+    def _round(self, price: float) -> float:
+        return round(round(price / self.tick_size) * self.tick_size, self.precision)
 
-        if self._traded_this_session:
-            return None
-
-        # Time filter
-        t_local = tick.t.astimezone(self.tz)
-        exit_time = t_local.replace(
-            hour=self.exit_hour,
-            minute=self.exit_minute,
+    def _minutes_since_open(self, local: datetime) -> float:
+        start = local.replace(
+            hour=self.rth_start.hour,
+            minute=self.rth_start.minute,
             second=0,
             microsecond=0,
         )
-        if t_local >= exit_time:
+        return (local - start).total_seconds() / 60
+
+    def _in_rth(self, local: datetime) -> bool:
+        return self.rth_start <= local.time() < self.rth_end
+
+    def _skipped(self, day: date) -> bool:
+        return day.strftime("%Y%m%d") in self.skip_dates
+
+    def atr(self) -> Optional[float]:
+        """Average RTH true range over the last atr_days full sessions; None until full."""
+        if len(self._true_ranges) < self.atr_days:
             return None
+        return sum(self._true_ranges) / len(self._true_ranges)
 
-        # Range size filter
-        range_ticks = range_size / self.tick_size
-        if range_ticks < self.min_range_ticks or range_ticks > self.max_range_ticks:
-            return None
+    # Sessions
 
-        now = tick.t
-        delta = tick.delta()
-        breakout_dist = self.breakout_ticks * self.tick_size
-        reversion_dist = self.reversion_ticks * self.tick_size
-
-        # If we are in an active attempt, update and check for confirmation
-        if self._attempt is not None:
-            if self._attempt.is_expired(now):
-                self.logger.debug("ORB attempt expired without confirmation")
-                self._attempt = None
-                self._reversion_detected = False
-                return None
-
-            # Cancel if price penetrates too far inside the range
-            max_pen = self.max_penetration_ticks * self.tick_size
-            if self._breakout_direction == "LONG" and tick.price < or_high - max_pen:
-                self.logger.debug(
-                    "ORB attempt cancelled: price penetrated too far below OR high"
-                )
-                self._attempt = None
-                self._reversion_detected = False
-                return None
-            elif self._breakout_direction == "SHORT" and tick.price > or_low + max_pen:
-                self.logger.debug(
-                    "ORB attempt cancelled: price penetrated too far above OR low"
-                )
-                self._attempt = None
-                self._reversion_detected = False
-                return None
-
-            self._attempt.on_tick(now, tick.price, delta, tick.size)
-
-            if self._confirmed(self._attempt):
-                return self._build_entry(tick, or_high, or_low, range_size)
-
-            return None
-
-        # Breakout detection
-        if not self._breakout_detected:
-            if tick.price > or_high + breakout_dist:
-                self._breakout_detected = True
-                self._breakout_direction = "LONG"
-                self.logger.debug(
-                    f"ORB breakout detected: LONG @ {tick.price} "
-                    f"(or_high={or_high}, threshold={or_high + breakout_dist})"
-                )
-            elif tick.price < or_low - breakout_dist:
-                self._breakout_detected = True
-                self._breakout_direction = "SHORT"
-                self.logger.debug(
-                    f"ORB breakout detected: SHORT @ {tick.price} "
-                    f"(or_low={or_low}, threshold={or_low - breakout_dist})"
-                )
-            return None
-
-        # Reversion detection
-        if not self._reversion_detected:
-            if self._breakout_direction == "LONG":
-                if tick.price <= or_high + reversion_dist:
-                    self._reversion_detected = True
-                    self.logger.debug(
-                        f"ORB reversion detected: price={tick.price} back to or_high={or_high}"
-                    )
-            elif self._breakout_direction == "SHORT":
-                if tick.price >= or_low - reversion_dist:
-                    self._reversion_detected = True
-                    self.logger.debug(
-                        f"ORB reversion detected: price={tick.price} back to or_low={or_low}"
-                    )
-
-            if not self._reversion_detected:
-                return None
-
-            if self._breakout_direction is None:
-                self.logger.error(
-                    "ORB reversion detected but breakout direction is None"
-                )
-                return None
-
-            # Start confirmation attempt
-            self._attempt = BandAttempt(
-                direction=self._breakout_direction,
-                start_t=now,
-                expire_t=now + timedelta(seconds=self.attempt_seconds),
-                start_price=tick.price,
-                min_price=tick.price,
-                max_price=tick.price,
-                last_price=tick.price,
-                tick_size=self.tick_size,
-                absorption_ticks=self.absorption_ticks,
+    def _finalize(self, s: _Session) -> None:
+        if s.open_valid and s.minutes >= self.min_session_minutes:
+            tr = s.high - s.low
+            prior = self._prior
+            same_contract = (
+                prior is not None
+                and prior.symbol == s.symbol
+                and not self._skipped(s.day)
             )
-            self._attempt.on_tick(now, tick.price, delta, tick.size)
+            if prior is not None and same_contract:
+                tr = max(tr, abs(s.high - prior.close), abs(s.low - prior.close))
+            self._true_ranges.append(tr)
+        self._prior = s
 
-            self.logger.debug(
-                f"ORB attempt started: {self._breakout_direction} @ {tick.price}"
-            )
+    def _on_price(
+        self,
+        t: datetime,
+        high: float,
+        low: float,
+        close: float,
+        symbol: Optional[str],
+        open_price: Optional[float] = None,
+    ) -> Optional[_Session]:
+        """Update the session; returns it if t is inside the RTH session."""
+        local = t.astimezone(self.tz)
+        if not self._in_rth(local):
             return None
 
+        day = local.date()
+        since_open = self._minutes_since_open(local)
+        if self._current is None or self._current.day != day:
+            if self._current is not None and self._current.day < day:
+                self._finalize(self._current)
+            first = open_price if open_price is not None else close
+            self._current = _Session(
+                day=day,
+                symbol=symbol,
+                open=first,
+                open_valid=since_open <= self.max_open_delay,
+                first_t=t,
+                last_t=t,
+                high=high,
+                low=low,
+                close=close,
+                or_high=high,
+                or_low=low,
+                or_close=close,
+            )
+
+        s = self._current
+        if since_open >= self.or_minutes and not s.or_complete:
+            # The OR is final before this price is looked at as a breakout
+            self._complete_or(s, t)
+
+        s.last_t, s.close = t, close
+        s.high, s.low = max(s.high, high), min(s.low, low)
+        if not s.or_complete:
+            s.or_high, s.or_low, s.or_close = (
+                max(s.or_high, high),
+                min(s.or_low, low),
+                close,
+            )
+        return s
+
+    def _skip_reason(self, s: _Session, atr: Optional[float]) -> Optional[str]:
+        if self._skipped(s.day):
+            return "date is in skip_dates"
+        if not s.open_valid:
+            return "the session's open was not seen"
+        needs_atr = (
+            self.stop_mode == "atr"
+            or self.min_or_atr is not None
+            or self.max_or_atr is not None
+        )
+        if needs_atr and atr is None:
+            return f"ATR history has {len(self._true_ranges)}/{self.atr_days} sessions"
+        or_range = s.or_high - s.or_low
+        if atr is not None and self.min_or_atr is not None:
+            if or_range < self.min_or_atr * atr:
+                return f"OR {or_range:.2f} is below {self.min_or_atr} x ATR {atr:.2f}"
+        if atr is not None and self.max_or_atr is not None:
+            if or_range > self.max_or_atr * atr:
+                return f"OR {or_range:.2f} is above {self.max_or_atr} x ATR {atr:.2f}"
+        if self.follow_or_candle and s.or_close == s.open:
+            return "the OR candle is a doji"
         return None
 
-    def _confirmed(self, attempt: BandAttempt) -> bool:
-        if attempt.sum_volume < self.min_attempt_volume:
-            return False
-
-        dr = attempt.delta_ratio()
-        if attempt.direction == "LONG":
-            if dr < self.delta_ratio_threshold:
-                return False
-        else:
-            if dr > -self.delta_ratio_threshold:
-                return False
-
-        min_resp = self.min_response_ticks * self.tick_size
-        if attempt.direction == "LONG":
-            if (attempt.last_price - attempt.min_price) < min_resp:
-                return False
-        else:
-            if (attempt.max_price - attempt.last_price) < min_resp:
-                return False
-
-        if self.min_absorbed_volume > 0:
-            if attempt.absorbed_volume < self.min_absorbed_volume:
-                return False
-
-        return True
-
-    def _build_entry(
-        self,
-        tick: Tick,
-        or_high: float,
-        or_low: float,
-        range_size: float,
-    ) -> Signal:
-        if self._attempt is None:
-            raise ValueError("Attempt is None when building entry signal")
-
-        direction = self._attempt.direction
-        entry = tick.price
-        dr = self._attempt.delta_ratio()
-        vol = self._attempt.sum_volume
-        absorbed = self._attempt.absorbed_volume
-
-        tp_dist = range_size * self.tp_range_multiplier
-        sl_dist = range_size * self.risk_range_multiplier
-
-        if direction == "LONG":
-            take_profit = round(entry + tp_dist, self.precision)
-            stop_loss = round(entry - sl_dist, self.precision)
-        else:
-            take_profit = round(entry - tp_dist, self.precision)
-            stop_loss = round(entry + sl_dist, self.precision)
-
-        self._traded_this_session = True
-        self._attempt = None
-
-        range_ticks = range_size / self.tick_size
-
-        self.logger.info(
-            f"{direction} ORB CONFIRMED at {entry} "
-            f"range=[{or_low:.{self.precision}f}, {or_high:.{self.precision}f}] "
-            f"({range_ticks:.0f} ticks) "
-            f"dr={dr:.3f} vol={vol} absorbed={absorbed} "
-            f"tp={take_profit} sl={stop_loss}",
+    def _complete_or(self, s: _Session, t: datetime) -> None:
+        s.or_complete = True
+        atr = self.atr()
+        atr_str = f"{atr:.2f}" if atr is not None else "n/a"
+        context = (
+            f"OR open={s.open} high={s.or_high} low={s.or_low} close={s.or_close} "
+            f"range={s.or_high - s.or_low:.2f} atr={atr_str}"
         )
 
+        reason = self._skip_reason(s, atr)
+        if reason is not None:
+            self.logger.info(f"[{self._ct(t)}] ORB not trading: {reason} ({context})")
+            return
+
+        sides: List[Tuple[str, float]] = []
+        if not self.follow_or_candle or s.or_close > s.open:
+            sides.append(("LONG", s.or_high))
+        if not self.follow_or_candle or s.or_close < s.open:
+            sides.append(("SHORT", s.or_low))
+        s.armed = [(d, lvl) for d, lvl in sides if self.direction in (None, d)]
+        if self.stop_mode == "atr" and atr is not None:
+            s.stop_distance = self.stop_atr_fraction * atr
+
+        armed = ", ".join(
+            f"{d} above {lvl}" if d == "LONG" else f"{d} below {lvl}"
+            for d, lvl in s.armed
+        )
+        self.logger.info(f"[{self._ct(t)}] ORB armed: {armed or 'nothing'} ({context})")
+
+    def _seed(self, candles: List[Dict[str, Any]]) -> None:
+        for candle in candles:
+            t = candle["t"]
+            if isinstance(t, str):
+                t = datetime.fromisoformat(t.replace("Z", "+00:00"))
+            s = self._on_price(
+                t,
+                candle["h"],
+                candle["l"],
+                candle["c"],
+                candle.get("symbol"),
+                open_price=candle["o"],
+            )
+            # A breakout inside the seed candles has already happened: don't chase it
+            if s is not None and s.or_complete and s.armed:
+                if self._broken(s, candle["h"], candle["l"]) is not None:
+                    self.logger.info(
+                        f"ORB breakout already happened at {self._ct(t)}, not trading today"
+                    )
+                    s.armed = []
+        if self._true_ranges or self._current is not None:
+            self.logger.info(
+                f"ORB seeded: {len(self._true_ranges)} sessions of ATR history, "
+                f"prior={self._prior.day if self._prior else None}, "
+                f"current={self._current.day if self._current else None}"
+            )
+
+    def _broken(
+        self, s: _Session, high: float, low: float
+    ) -> Optional[Tuple[str, float]]:
+        for direction, level in s.armed:
+            if direction == "LONG" and high > level:
+                return direction, level
+            if direction == "SHORT" and low < level:
+                return direction, level
+        return None
+
+    def is_flat_time(self, t: datetime) -> bool:
+        return t.astimezone(self.tz).time() >= self.flat_time
+
+    def check(self, tick: Tick, **kwargs: Any) -> Signal | None:
+        """
+        Update the session on every tick and return a Signal on the day's first trade
+        beyond an armed OR level.
+        """
+        s = self._on_price(tick.t, tick.price, tick.price, tick.price, tick.symbol)
+        if s is None or not s.or_complete or not s.armed:
+            return None
+        if self.is_flat_time(tick.t):
+            return None
+
+        broken = self._broken(s, tick.price, tick.price)
+        if broken is None:
+            return None
+        direction, level = broken
+        s.armed = []
+
+        entry = tick.price
+        sign = 1 if direction == "LONG" else -1
+        if s.stop_distance is not None:
+            stop_loss = self._round(entry - sign * s.stop_distance)
+        else:
+            stop_loss = s.or_low if direction == "LONG" else s.or_high
+        take_profit = 0.0
+        if self.target_r is not None:
+            take_profit = self._round(
+                entry + sign * self.target_r * abs(entry - stop_loss)
+            )
+
+        target_str = f" tp={take_profit}" if self.target_r is not None else ""
+        self.logger.info(
+            f"[{self._ct(tick.t)}] {direction} ORB at {entry} (level {level}, "
+            f"OR [{s.or_low}, {s.or_high}]) sl={stop_loss}{target_str}"
+        )
         return Signal(
             timestamp=tick.t,
             direction=direction,
@@ -308,13 +342,6 @@ class OpeningRangeBreakout:
             profit_target=take_profit,
             stop_target=stop_loss,
         )
-
-    def reset(self) -> None:
-        self._breakout_direction = None
-        self._breakout_detected = False
-        self._reversion_detected = False
-        self._attempt = None
-        self._traded_this_session = False
 
     def get_backtest_handler(
         self,
@@ -325,13 +352,36 @@ class OpeningRangeBreakout:
         return orb_handler
 
     def __repr__(self) -> str:
-        or_ = self.opening_range
-        if or_.is_locked:
-            return (
-                f"OpeningRangeBreakout(range=[{or_.low:.4f}, {or_.high:.4f}], "
-                f"size={or_.range_size:.4f})"
-            )
-        return "OpeningRangeBreakout(range=pending)"
+        return (
+            f"OpeningRangeBreakout(or={self.or_minutes}m, stop={self.stop_mode}, "
+            f"follow_or_candle={self.follow_or_candle}, target_r={self.target_r})"
+        )
+
+
+def _exit(
+    state: TickerState,
+    logger: logging.Logger,
+    strategy: OpeningRangeBreakout,
+    tick: Tick,
+    price: float,
+    reason: str,
+) -> None:
+    position = state.position
+    if position is None:
+        return
+
+    pnl = position.close(price)
+    state.total_pnl += pnl
+
+    log_with_color(
+        logger,
+        f"[{strategy._ct(tick.t)}] ORB {reason}, "
+        f"Start = {strategy._ct(position.timestamp)}, End = {strategy._ct(tick.t)}, "
+        f"PnL = ${pnl:.2f}",
+        Fore.GREEN if pnl > 0 else Fore.RED,
+        "info",
+    )
+    state.position = None
 
 
 def orb_handler(tick: Tick, logger: logging.Logger, state: TickerState) -> None:
@@ -341,194 +391,32 @@ def orb_handler(tick: Tick, logger: logging.Logger, state: TickerState) -> None:
         )
 
     strategy = state.strategy
-
-    # Handler owns the opening range update
-    strategy.opening_range.on_tick(tick)
-
-    # Time exit check
-    t_local = tick.t.astimezone(strategy.tz)
-    exit_time = t_local.replace(
-        hour=strategy.exit_hour,
-        minute=strategy.exit_minute,
-        second=0,
-        microsecond=0,
-    )
-
+    signal = strategy.check(tick)
     position = state.position
 
-    if position is not None and t_local >= exit_time:
-        pnl = position.close(tick.price)
-        state.total_pnl += pnl
-
-        ts_start = position.timestamp.replace(microsecond=0).astimezone(
-            ZoneInfo("America/Chicago")
-        )
-        ts_end = tick.t.replace(microsecond=0).astimezone(ZoneInfo("America/Chicago"))
-
-        log_with_color(
-            logger,
-            f"ORB time exit, Start = {ts_start}, End = {ts_end}, "
-            f"PnL = ${pnl:.2f} ({position.num_contracts()} contract{'s' if position.num_contracts() > 1 else ''})",
-            Fore.GREEN if pnl > 0 else Fore.RED,
-            "info",
-        )
-        state.position = None
+    if position is not None:
+        long = position.direction == "LONG"
+        if strategy.is_flat_time(tick.t):
+            _exit(state, logger, strategy, tick, tick.price, "time exit")
+        elif (long and tick.price <= position.stop_loss) or (
+            not long and tick.price >= position.stop_loss
+        ):
+            _exit(state, logger, strategy, tick, position.stop_loss, "stop loss")
+        elif position.take_profit != 0.0 and (
+            (long and tick.price >= position.take_profit)
+            or (not long and tick.price <= position.take_profit)
+        ):
+            _exit(state, logger, strategy, tick, position.take_profit, "take profit")
         return
 
-    # If we are not in a position, check for entry signal
-    if position is None:
-        or_ = strategy.opening_range
-        signal = strategy.check(
-            tick,
-            or_high=or_.high,
-            or_low=or_.low,
-            or_locked=or_.is_locked,
-            range_size=or_.range_size,
+    if signal is not None:
+        state.position = Position(
+            timestamp=signal.timestamp,
+            direction=signal.direction,
+            entries=[Entry(price=signal.entry, size=signal.size)],
+            tick_size=strategy.tick_size,
+            tick_value=strategy.tick_value,
+            take_profit=signal.profit_target,
+            stop_loss=signal.stop_target,
+            order_manager=state.order_manager,
         )
-        if signal is not None:
-            state.position = Position(
-                timestamp=signal.timestamp,
-                direction=signal.direction,
-                entries=[Entry(price=signal.entry, size=signal.size)],
-                tick_size=strategy.tick_size,
-                tick_value=strategy.tick_value,
-                take_profit=signal.profit_target,
-                stop_loss=signal.stop_target,
-            )
-        return
-
-    direction = position.direction
-
-    # If the position is not yet unwinding, check for stop loss or take profit hits
-    if not position.unwinding:
-        # If we hit our hard stop, close everything and log
-        sl_hit = False
-        if direction == "LONG" and tick.price <= position.stop_loss:
-            sl_hit = True
-        elif direction == "SHORT" and tick.price >= position.stop_loss:
-            sl_hit = True
-
-        if sl_hit:
-            pnl = position.close(position.stop_loss)
-            state.total_pnl += pnl
-
-            ts_start = position.timestamp.replace(microsecond=0).astimezone(
-                ZoneInfo("America/Chicago")
-            )
-            ts_end = tick.t.replace(microsecond=0).astimezone(
-                ZoneInfo("America/Chicago")
-            )
-
-            log_with_color(
-                logger,
-                f"ORB stop loss, Start = {ts_start}, End = {ts_end}, "
-                f"PnL = ${pnl:.2f}",
-                Fore.RED,
-                "info",
-            )
-            state.position = None
-            return
-
-        # If we hit our profit target, cut tp_contracts
-        tp_hit = False
-        if direction == "LONG" and tick.price >= position.take_profit:
-            tp_hit = True
-        elif direction == "SHORT" and tick.price <= position.take_profit:
-            tp_hit = True
-
-        if tp_hit:
-            tp_contracts = strategy.tp_contracts
-            remaining_before = position.num_contracts()
-
-            # If tp_contracts >= total, close everything
-            if tp_contracts >= remaining_before:
-                pnl = position.close(position.take_profit)
-                state.total_pnl += pnl
-
-                ts_start = position.timestamp.replace(microsecond=0).astimezone(
-                    ZoneInfo("America/Chicago")
-                )
-                ts_end = tick.t.replace(microsecond=0).astimezone(
-                    ZoneInfo("America/Chicago")
-                )
-
-                log_with_color(
-                    logger,
-                    f"ORB take profit (all), Start = {ts_start}, End = {ts_end}, "
-                    f"PnL = ${pnl:.2f}",
-                    Fore.GREEN if pnl > 0 else Fore.RED,
-                    "info",
-                )
-                state.position = None
-                return
-
-            # If tp_contracts < total, cut tp_contracts and activate runner
-            pnl = position.cut(tp_contracts, position.take_profit)
-            state.total_pnl += pnl
-            position.unwinding = True
-
-            # Set trailing stop for the runner
-            trail_dist = strategy.trail_ticks * strategy.tick_size
-            if direction == "LONG":
-                position.stop_loss = tick.price - trail_dist
-            else:
-                position.stop_loss = tick.price + trail_dist
-
-            remaining = position.num_contracts()
-
-            ts_start = position.timestamp.replace(microsecond=0).astimezone(
-                ZoneInfo("America/Chicago")
-            )
-            ts_end = tick.t.replace(microsecond=0).astimezone(
-                ZoneInfo("America/Chicago")
-            )
-
-            log_with_color(
-                logger,
-                f"ORB take profit ({tp_contracts} closed), Start = {ts_start}, End = {ts_end}, "
-                f"PnL = ${pnl:.2f} ({remaining} runner{'s' if remaining > 1 else ''} trailing)",
-                Fore.GREEN if pnl > 0 else Fore.RED,
-                "info",
-            )
-            return
-
-    # If we are in an unwinding state, handle trailing stop
-    if position.unwinding:
-        trail_dist = strategy.trail_ticks * strategy.tick_size
-
-        # Ratchet trailing stop
-        if direction == "LONG":
-            new_stop = tick.price - trail_dist
-            if new_stop > position.stop_loss:
-                position.stop_loss = new_stop
-        else:
-            new_stop = tick.price + trail_dist
-            if new_stop < position.stop_loss:
-                position.stop_loss = new_stop
-
-        # Check trailing stop hit
-        trail_hit = False
-        if direction == "LONG" and tick.price <= position.stop_loss:
-            trail_hit = True
-        elif direction == "SHORT" and tick.price >= position.stop_loss:
-            trail_hit = True
-
-        if trail_hit:
-            pnl = position.close(position.stop_loss)
-            state.total_pnl += pnl
-
-            ts_start = position.timestamp.replace(microsecond=0).astimezone(
-                ZoneInfo("America/Chicago")
-            )
-            ts_end = tick.t.replace(microsecond=0).astimezone(
-                ZoneInfo("America/Chicago")
-            )
-
-            log_with_color(
-                logger,
-                f"ORB runner trailing stop, Start = {ts_start}, End = {ts_end}, "
-                f"PnL = ${pnl:.2f}",
-                Fore.GREEN if pnl > 0 else Fore.RED,
-                "info",
-            )
-            state.position = None

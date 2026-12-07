@@ -102,6 +102,19 @@ services:
     # debug logs the noise area bands and checks
     command: ["--name", "mnq_noise_area", "--level", "debug"]
 
+  mnq_orb:
+    <<: *farmer
+    command: ["--name", "mnq_orb", "--level", "info"]
+
+  # Daily strategies: history files live in data/state/ (see seed_daily_history.py)
+  mes_daily_ibs:
+    <<: *farmer
+    command: ["--name", "mes_daily_ibs", "--level", "info"]
+
+  mes_daily_rsi2:
+    <<: *farmer
+    command: ["--name", "mes_daily_rsi2", "--level", "info"]
+
   mnq_vwap_mean_reversion_ladder:
     <<: *farmer
     command: ["--name", "mnq_vwap_mean_reversion_ladder", "--level", "info"]
