@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -267,3 +268,34 @@ def test_decision_pending_at_restart_fills_at_the_next_tick(tmp_path: Path) -> N
     state = run(strategy, [tick(days[5], 0.01, 50)])
     # Fills at the current price with a stop from there
     assert state.position is not None and state.position.stop_loss == 20.0
+
+
+def test_resume_overridden_by_the_last_close_stays_flat_and_says_so(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path = tmp_path / "history.json"
+    days = weekdays(7)
+    # Long from day 5's open; day 5 closes mid-range, so the rules exit at day 6's open
+    write_history(path, [(d, 100.0) for d in days[:4]])
+    raw = json.loads(path.read_text())["bars"]
+    raw.append(DailyBar(days[4], 100, 105, 95, 96, 1e6, "databento").to_json())
+    raw.append(DailyBar(days[5], 96, 101, 91, 96, 1e6, "databento").to_json())
+    path.write_text(json.dumps({"bars": raw}))
+
+    logger = logging.getLogger("test_daily_reversal")
+    params = DailyReversalParams(
+        tick_size=0.25,
+        tick_value=1.25,
+        rule="ibs",
+        atr_days=3,
+        history_file=str(path),
+    )
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        strategy = DailyReversal(logger, [], params)
+    assert strategy.resume is not None and strategy.resume[0] == 1
+    assert strategy.pending is not None and strategy.pending.target == 0
+    assert "overridden" in caplog.text and "stays flat" in caplog.text
+    assert "resuming" not in caplog.text
+
+    state = run(strategy, [tick(days[6], 0.01, 95)])
+    assert state.position is None

@@ -120,12 +120,39 @@ class DailyReversal:
         self._seed(candles)
         if params.resume_on_start:
             self.resume, self.pending = self._replay()
+            self._log_resume()
+
+    def _log_resume(self) -> None:
+        """Say what the first weekday tick will do: the replayed position, then the
+        decision from the last close, which overrides it."""
+        name = {1: "LONG", -1: "SHORT", 0: "flat"}
+        rule = self.rule.upper()
+        held = 0 if self.resume is None else self.resume[0]
+        pending = self.pending
+        if pending is None or pending.target == held:
             if self.resume is not None:
                 d, stop = self.resume
                 self.logger.info(
-                    f"DAILY {self.rule.upper()} resuming {'LONG' if d > 0 else 'SHORT'} "
-                    f"(stop {stop}) at the first weekday tick"
+                    f"DAILY {rule} resuming {name[d]} (stop {stop}) at the first "
+                    "weekday tick, unless price is already beyond the stop"
                 )
+            else:
+                self.logger.info(f"DAILY {rule} flat, nothing pending")
+            return
+        if self.resume is not None:
+            d, stop = self.resume
+            was = f"replayed position {name[d]} (stop {stop}) is overridden: "
+        else:
+            was = ""
+        if pending.target == 0:
+            self.logger.info(
+                f"DAILY {rule} {was}the last close decided exit, so it stays flat"
+            )
+        else:
+            self.logger.info(
+                f"DAILY {rule} {was}the last close decided {name[pending.target]}, "
+                "entered at the first weekday tick"
+            )
 
     def _round(self, price: float) -> float:
         return round(round(price / self.tick_size) * self.tick_size, self.precision)
@@ -396,10 +423,12 @@ class DailyReversal:
         ibs = self.ibs(b)
         rsi = self.rsi2(self.bars)
         atr = self.atr(self.bars)
+        trend = self.sma(self.bars, self.trend_sma)
         self.logger.info(
             f"DAILY {self.rule.upper()} bar {b.day} O={b.open} H={b.high} L={b.low} "
             f"C={b.close} V={b.volume:.0f} ibs={'n/a' if ibs is None else f'{ibs:.2f}'} "
             f"rsi2={'n/a' if rsi is None else f'{rsi:.1f}'} "
+            f"sma{self.trend_sma}={'n/a' if trend is None else f'{trend:.2f}'} "
             f"atr={'n/a' if atr is None else f'{atr:.2f}'} position={position} "
             f"decision={'hold' if self.pending is None else self.pending.target}"
         )
