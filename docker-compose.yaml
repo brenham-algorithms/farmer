@@ -1,13 +1,16 @@
-# Farmer stack: Redis, the distributor, and one container per farmer.
+# Farmer stack: Redis, the distributor, QuestDB and almanac (tick recording), and
+# one container per farmer.
 #
 # Layout expected on the server (repos cloned side by side):
 #   ~/farmer/               this repo, with config.yaml next to this file
 #   ~/distributor/          with its own config.yaml
+#   ~/almanac/              with its own config.yaml
 #
-# Both config.yaml files are gitignored and hold credentials. They're mounted
+# The config.yaml files are gitignored and may hold credentials. They're mounted
 # read-only and never baked into an image. Containers reach Redis by its service
 # name on the "farm" network, so the server configs must use redis_host: "redis"
-# (distributor config, each farmer's data_source and order_manager_params).
+# (distributor config, each farmer's data_source and order_manager_params). The
+# almanac config uses questdb host "questdb" and redis host "redis".
 #
 # Usage:
 #   docker compose up -d --build              # Redis, distributor, all farmers
@@ -15,6 +18,7 @@
 #   tail -f data/logs/mnq_day_type/$(ls data/logs/mnq_day_type | tail -1)
 #   docker compose exec redis redis-cli SUBSCRIBE "ticks:CON.F.US.MNQ.Z26"
 #   redis-cli -h <server-ip> PING             # from another machine on the LAN (port 6379)
+#   http://<server-ip>:9000                   # QuestDB console (ticks recorded by almanac)
 #   docker compose down                       # SIGINT to each: farmers flatten, distributor unsubscribes
 #
 # This stack is for forward testing and logging: every farmer here should have its
@@ -88,6 +92,48 @@ services:
     restart: unless-stopped
     logging: *logging
 
+  # Tick store. Published on the LAN, like Redis, so CSV imports and backtests can run
+  # from another machine: 9000 is the web console, REST and ILP/HTTP, 8812 is the
+  # Postgres wire protocol. The console has no password and can drop tables, so this
+  # also relies on the server being reachable only from the private network.
+  questdb:
+    image: questdb/questdb:10.3.0
+    environment:
+      QDB_TELEMETRY_ENABLED: "false"
+    volumes:
+      - questdb-data:/var/lib/questdb
+    networks: [farm]
+    ports:
+      - "9000:9000"
+      - "8812:8812"
+    healthcheck:
+      # The minimal health server on 9003 (not published)
+      test: ["CMD", "curl", "-fs", "http://localhost:9003/"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    stop_grace_period: 60s
+    restart: unless-stopped
+    logging: *logging
+
+  # Records every tick the distributor publishes into QuestDB (see ../almanac)
+  almanac:
+    image: almanac
+    build: ../almanac
+    command: ["--config", "config.yaml", "--level", "info"]
+    volumes:
+      - ../almanac/config.yaml:/app/config.yaml:ro
+    networks: [farm]
+    depends_on:
+      redis:
+        condition: service_healthy
+      questdb:
+        condition: service_healthy
+    stop_grace_period: 30s
+    restart: unless-stopped
+    logging: *logging
+
   # Farmers (each must have a matching entry in config.yaml)
   mnq_day_type:
     <<: *farmer
@@ -125,3 +171,6 @@ services:
 
 networks:
   farm:
+
+volumes:
+  questdb-data:
