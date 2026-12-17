@@ -4,25 +4,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from aggregators import CsvAggregator
 from api.models import BacktestConfig, BacktestResponse, BacktestResult
-from core import Tick, run_engine_async
+from core import Tick
 from strategies import build_strategy
-from tickers import CsvTicker, TickerState
+from tickers import TickerState
 
-
-def _has_trades_file(
-    config: BacktestConfig, bt_date: str, logger: logging.Logger
-) -> bool:
-    # RTH-only data sets have no files for Sundays or exchange holidays
-    if config.strategy.ticker_params is None:
-        return True  # The caller's validation reports this
-    data_dir = getattr(config.strategy.ticker_params.data_source, "data_dir", "")
-    path = Path(f"{data_dir}/glbx-mdp3-{bt_date}.trades.csv")
-    if not path.exists():
-        logger.warning(f"No trades file for {bt_date} ({path}), skipping")
-        return False
-    return True
+from .data import TradeData
 
 
 def flatten_at_end_of_file(
@@ -66,15 +53,24 @@ async def _run_backtest_async_without_seeding(
             "Ticker parameters are required for backtesting without seeding"
         )
 
-    if config.strategy.ticker_params.data_source.kind != "csv":
-        raise ValueError(
-            f"Unsupported data_source for backtesting: {config.strategy.ticker_params.data_source.kind}"
-        )
-
-    results: List[BacktestResult] = []
-
     if logger is None:
         logger = logging.getLogger("backtest_async_without_seeding")
+
+    with TradeData(logger, config.strategy.ticker_params) as data:
+        results = _run_days_without_seeding(config, logger, data)
+
+    return BacktestResponse(
+        backtest_name=config.name,
+        total_pnl=round(sum(r.pnl for r in results), 2),
+        results=results,
+    )
+
+
+def _run_days_without_seeding(
+    config: BacktestConfig, logger: logging.Logger, data: TradeData
+) -> List[BacktestResult]:
+    assert config.strategy.ticker_params is not None
+    results: List[BacktestResult] = []
 
     persist = config.strategy.persist_across_files
     if persist:
@@ -84,7 +80,7 @@ async def _run_backtest_async_without_seeding(
 
     running_total = 0.0
     for bt_date in config.get_dates():
-        if not _has_trades_file(config, bt_date, logger):
+        if not data.has_day(bt_date):
             continue
 
         logger.info(f"Running backtest {config.name} for date: {bt_date}")
@@ -94,27 +90,23 @@ async def _run_backtest_async_without_seeding(
             handler = strategy.get_backtest_handler()
             state = TickerState(strategy=strategy, total_pnl=0.0, position=None)
 
-        ticker = CsvTicker(logger, config.strategy.ticker_params, bt_date)
+        ticker = data.ticker(handler, state, bt_date)
+        ticker.start()
 
-        last_tick = await run_engine_async(ticker, logger, state, handler)
         if config.strategy.flatten_at_end_of_file:
-            flatten_at_end_of_file(state, last_tick, logger)
+            flatten_at_end_of_file(state, ticker.last_tick, logger)
 
         config.strategy.ticker_params.start_symbol = ticker.current_symbol
 
         results.append(
             BacktestResult(
                 pnl=round(state.total_pnl - running_total, 2),
-                trades_file=str(ticker.trade_path),
+                trades_file=data.label(bt_date),
             )
         )
         running_total = state.total_pnl if persist else 0.0
 
-    return BacktestResponse(
-        backtest_name=config.name,
-        total_pnl=round(sum(r.pnl for r in results), 2),
-        results=results,
-    )
+    return results
 
 
 async def _run_backtest_async_with_seeding(
@@ -130,18 +122,28 @@ async def _run_backtest_async_with_seeding(
     if config.strategy.ticker_params is None:
         raise ValueError("Ticker parameters are required for backtesting with seeding")
 
-    if config.strategy.ticker_params.data_source.kind != "csv":
-        raise ValueError(
-            f"Unsupported data_source for backtesting: {config.strategy.ticker_params.data_source.kind}"
-        )
-
-    results: List[BacktestResult] = []
-
     if logger is None:
         logger = logging.getLogger("backtest_async_with_seeding")
 
+    with TradeData(logger, config.strategy.ticker_params) as data:
+        results = _run_days_with_seeding(config, logger, data)
+
+    return BacktestResponse(
+        backtest_name=config.name,
+        total_pnl=round(sum(r.pnl for r in results), 2),
+        results=results,
+    )
+
+
+def _run_days_with_seeding(
+    config: BacktestConfig, logger: logging.Logger, data: TradeData
+) -> List[BacktestResult]:
+    assert config.strategy.aggregation_params is not None
+    assert config.strategy.ticker_params is not None
+    results: List[BacktestResult] = []
+
     for bt_date in config.get_dates():
-        if not _has_trades_file(config, bt_date, logger):
+        if not data.has_day(bt_date):
             continue
 
         d = datetime.strptime(bt_date, "%Y%m%d").date()
@@ -153,13 +155,9 @@ async def _run_backtest_async_with_seeding(
         )
         end_date = d - timedelta(days=1)
 
-        # Build a list of historical candles over the specified time window via CsvAggregator
-        aggregator = CsvAggregator(
-            logger,
-            config.strategy.aggregation_params,
-            config.strategy.ticker_params,
-            start_date,
-            end_date,
+        # Build a list of historical candles over the specified time window
+        aggregator = data.aggregator(
+            config.strategy.aggregation_params, start_date, end_date
         )
         candles = aggregator.get_candles()
 
@@ -170,23 +168,19 @@ async def _run_backtest_async_with_seeding(
         # Initialize / reset handler state
         state: TickerState = TickerState(strategy=strategy)
 
-        ticker = CsvTicker(logger, config.strategy.ticker_params, bt_date)
+        ticker = data.ticker(handler, state, bt_date)
+        ticker.start()
 
-        last_tick = await run_engine_async(ticker, logger, state, handler)
         if config.strategy.flatten_at_end_of_file:
-            flatten_at_end_of_file(state, last_tick, logger)
+            flatten_at_end_of_file(state, ticker.last_tick, logger)
 
         config.strategy.ticker_params.start_symbol = ticker.current_symbol
 
         results.append(
             BacktestResult(
                 pnl=round(state.total_pnl, 2),
-                trades_file=str(ticker.trade_path),
+                trades_file=data.label(bt_date),
             )
         )
 
-    return BacktestResponse(
-        backtest_name=config.name,
-        total_pnl=round(sum(r.pnl for r in results), 2),
-        results=results,
-    )
+    return results

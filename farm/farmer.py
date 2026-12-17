@@ -3,6 +3,7 @@ from typing import Optional
 
 from aggregators import ProjectXAggregator
 from api.models import StrategyConfig
+from core import Ticker
 from core.journal import Journal, JournalingHandler
 from order_managers import ProjectXOrderManager
 from strategies import build_strategy
@@ -59,7 +60,7 @@ class Farmer:
             order_manager=self.order_manager,
         )
 
-        self.ticker: ProjectXTicker | RedisTicker
+        self.ticker: Ticker
         if strategy_conf.ticker_params.data_source.kind == "projectx":
             self.ticker = ProjectXTicker(
                 logger,
