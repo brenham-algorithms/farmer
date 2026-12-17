@@ -902,7 +902,22 @@ class RedisDataSource(BaseModel):
     contract_id: str
 
 
-DataSource = Union[CsvDataSource, ProjectXDataSource, RedisDataSource]
+class QuestDbDataSource(BaseModel):
+    """Historical trades stored in QuestDB by almanac, read back in CSV file order."""
+
+    kind: Literal["questdb"] = "questdb"
+    host: str = "localhost"
+    pg_port: int = 8812
+    user: str = "admin"
+    password: str = "quest"
+    table: str = "trades"
+    # Almanac source tag: "databento" for the imported CSVs, "projectx" for live ticks
+    source: str = "databento"
+
+
+DataSource = Union[
+    CsvDataSource, ProjectXDataSource, RedisDataSource, QuestDbDataSource
+]
 
 
 class TickerParams(BaseModel):

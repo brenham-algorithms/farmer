@@ -6,26 +6,27 @@ from typing import Callable
 import redis
 
 from api.models import TickerParams
+from core.protocols import Ticker
 from core.types import Tick
 
 from .state import TickerState
 
 
-class RedisTicker:
+class RedisTicker(Ticker):
     """
     Subscribes to a Redis pub/sub channel and feeds ticks to the
     handler. Designed to consume ticks published by the distributor.
 
-    Follows the same callback pattern as ProjectXTicker: handler and
-    state are passed in the constructor, and the handler is called
-    on every tick.
+    Implements core.Ticker: handler and state are passed in the
+    constructor, and start() calls the handler on every tick until
+    the user stops it.
     """
 
     def __init__(
         self,
         logger: logging.Logger,
         params: TickerParams,
-        handler: Callable,
+        handler: Callable[[Tick, logging.Logger, TickerState], None],
         state: TickerState,
     ) -> None:
         if params.data_source.kind != "redis":
@@ -47,7 +48,7 @@ class RedisTicker:
         self.channel = f"ticks:{params.data_source.contract_id}"
         self.pubsub = self.redis.pubsub()
 
-    def start(self):
+    def start(self) -> None:
         self.pubsub.subscribe(self.channel)
         self.logger.info(f"subscribed to Redis channel {self.channel}")
 

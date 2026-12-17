@@ -47,7 +47,7 @@ Reusable building blocks that strategies compose:
 
 ## Entrypoints
 
-**backtest.py** — Run strategies against historical CSV tick data.
+**backtest.py** — Run strategies against historical tick data, from CSV files or QuestDB.
 
 ```bash
 python backtest.py --config config.yaml --name mes_level_bounce_7500
@@ -103,6 +103,19 @@ backtests:
         entry_min_absorption_ratio: 0.40
 ```
 
+### Historical data from QuestDB
+
+Backtests can read trades from the QuestDB tick store that [almanac](https://github.com/brenham-algorithms/almanac) fills, instead of the CSV files. Replace the `csv` data source with:
+
+```yaml
+        data_source:
+          kind: "questdb"
+          host: "192.168.100.61"   # defaults: localhost, pg_port 8812, user admin, password quest, table trades
+          source: "databento"      # imported CSVs; "projectx" for recorded live ticks
+```
+
+Keep `symbols` and `start_symbol` as they were. RTH-only data is stored as `MNQ.v.0` and 24-hour data under the real contracts, so the symbols choose the data set the way `data_dir` used to. Almanac returns each day in the CSV file's order, so the ticks, contract rolls and results match the CSV backtest. With `aggregation_params`, the seeding candles come from the same source as the ticks.
+
 ## Setup
 
 ```bash
@@ -118,6 +131,7 @@ Requires Python 3.12+.
 
 - [projectx-python](https://github.com/brenham-algorithms/projectx-python) — shared ProjectX/TopstepX API client
 - [distributor](https://github.com/brenham-algorithms/distributor) — market data feed distributor (Redis fan-out for concurrent strategy execution)
+- [almanac](https://github.com/brenham-algorithms/almanac) — tick store: records live ticks and the imported CSVs in QuestDB for backtests
 
 ## Disclaimer
 

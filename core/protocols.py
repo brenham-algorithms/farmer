@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Dict, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Dict, Protocol
 
 if TYPE_CHECKING:
     from tickers.state import TickerState
@@ -9,14 +9,15 @@ if TYPE_CHECKING:
     from .types import Signal, Tick
 
 
-# Pseudo interface for anything that can stream tick objects synchronously
+# Interface for anything that feeds ticks to a handler. A ticker takes the handler
+# and its TickerState in the constructor, and start() calls
+# handler(tick, logger, state) for every tick. start() blocks until the ticks run
+# out (CSV) or the user stops it (live). Tickers subclass this explicitly.
 class Ticker(Protocol):
-    def __iter__(self) -> Iterator[Tick]: ...
+    handler: Callable[[Tick, logging.Logger, TickerState], None]
+    state: TickerState
 
-
-# Pseudo interface for anything that can stream tick objects asynchronously
-class AsyncTicker(Protocol):
-    def __aiter__(self) -> AsyncIterator[Tick]: ...
+    def start(self) -> None: ...
 
 
 # Pseudo interface for anything that can aggregate candles

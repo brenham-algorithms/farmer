@@ -7,17 +7,18 @@ from projectx_client import Auth
 from signalrcore.hub_connection_builder import HubConnectionBuilder
 
 from api.models import TickerParams
+from core.protocols import Ticker
 from core.types import Tick
 
 from .state import TickerState
 
 
-class ProjectXTicker:
+class ProjectXTicker(Ticker):
     def __init__(
         self,
         logger: logging.Logger,
         params: TickerParams,
-        handler: Callable,
+        handler: Callable[[Tick, logging.Logger, TickerState], None],
         state: TickerState,
     ) -> None:
         if params.data_source.kind != "projectx":
@@ -29,6 +30,7 @@ class ProjectXTicker:
         self.params = params
         self.handler = handler
         self.state = state
+        self.contract_id = params.data_source.contract_id
 
         self.jwt_token = Auth(
             base_url=params.data_source.base_url,
@@ -64,7 +66,7 @@ class ProjectXTicker:
         self.market_hub.on_error(self.on_error)
         self.market_hub.on("GatewayTrade", self.on_trade)
 
-    def start(self):
+    def start(self) -> None:
         self.market_hub.start()
         try:
             while True:
@@ -75,7 +77,7 @@ class ProjectXTicker:
             )
             self.market_hub.send(
                 "UnsubscribeContractTrades",
-                [self.params.data_source.contract_id],
+                [self.contract_id],
             )
             self.market_hub.stop()
 
@@ -88,11 +90,11 @@ class ProjectXTicker:
         # Subscribe to the configured futures contract
         self.market_hub.send(
             "SubscribeContractTrades",
-            [self.params.data_source.contract_id],
+            [self.contract_id],
         )
 
         self.logger.info(
-            f"subscribed to contract {self.params.data_source.contract_id}",
+            f"subscribed to contract {self.contract_id}",
             extra={"event": "market_hub_subscribe"},
         )
 
