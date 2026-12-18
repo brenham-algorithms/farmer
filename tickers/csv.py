@@ -28,9 +28,11 @@ def _parse_ts_event(ts: str) -> datetime:
 class CsvTicker(Ticker):
     """
     Feeds trade ticks from one day's CME-style CSV (GLBX MDP3 trades dump)
-    to the handler. You can throttle playback via 'throttle' or run full
-    speed. start() returns at the end of the file, and last_tick holds the
-    final tick fed to the handler.
+    to the handler. You can throttle playback via the data source's
+    'throttle' or run full speed. start() returns at the end of the file, and
+    last_tick holds the final tick fed to the handler. Pass the run's
+    ContractRoll to carry the active contract over from the previous day;
+    without one, the day starts on roll.start_symbol.
     """
 
     def __init__(
@@ -40,21 +42,22 @@ class CsvTicker(Ticker):
         handler: Callable[[Tick, logging.Logger, TickerState], None],
         state: TickerState,
         trade_date: str,
+        roll: Optional[ContractRoll] = None,
     ) -> None:
-        if params.data_source.kind != "csv":
-            raise ValueError(
-                f"Invalid data_source for CsvTicker: {params.data_source.kind}"
-            )
+        data_source = params.data_source
+        if data_source.kind != "csv":
+            raise ValueError(f"Invalid data_source for CsvTicker: {data_source.kind}")
 
         self.logger = logger
         self.params = params
+        self.data_source = data_source
         self.handler = handler
         self.state = state
 
         self.trade_path = Path(
-            f"{params.data_source.data_dir}/glbx-mdp3-{trade_date}.trades.csv"
+            f"{data_source.data_dir}/glbx-mdp3-{trade_date}.trades.csv"
         )
-        self.roll = ContractRoll(logger, params)
+        self.roll = roll if roll is not None else ContractRoll(logger, data_source)
         self.last_tick: Optional[Tick] = None
 
     @property
@@ -84,7 +87,7 @@ class CsvTicker(Ticker):
                         continue
 
                     # Ignore irrelevant symbols
-                    if row[symbol_i] not in self.params.symbols:
+                    if row[symbol_i] not in self.data_source.symbols:
                         continue
 
                     t = _parse_ts_event(row[ts_event_i])
@@ -105,8 +108,9 @@ class CsvTicker(Ticker):
                     continue
 
     def start(self) -> None:
+        self.roll.new_day()
         for tick in self._rows():
-            if self.params.throttle:
-                time.sleep(self.params.throttle)
+            if self.data_source.throttle:
+                time.sleep(self.data_source.throttle)
             self.last_tick = tick
             self.handler(tick, self.logger, self.state)

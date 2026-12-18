@@ -2,10 +2,10 @@ import logging
 import re
 from datetime import date
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from api.models import AggregationParams, TickerParams
-from tickers import CsvTicker, TickerState
+from tickers import ContractRoll, CsvTicker, TickerState
 
 from .ticks import TickAggregator, _aggregator_handler
 
@@ -32,17 +32,18 @@ class CsvAggregator(TickAggregator):
         self,
         logger: logging.Logger,
         params: AggregationParams,
-        ticker_params: TickerParams,
         start_date: date,
         end_date: date,
+        roll: Optional[ContractRoll] = None,
     ) -> None:
-        if ticker_params.data_source.kind != "csv":
+        super().__init__(logger, params, start_date, end_date, roll)
+        data_source = params.data_source
+        if data_source.kind != "csv":
             raise ValueError(
-                f"Invalid data source for CsvAggregator: {ticker_params.data_source.kind}"
+                f"Invalid data source for CsvAggregator: {data_source.kind}"
             )
 
-        super().__init__(logger, params, ticker_params, start_date, end_date)
-        self.data_dir = Path(ticker_params.data_source.data_dir)
+        self.data_dir = Path(data_source.data_dir)
 
     def _dates(self) -> List[date]:
         # Collect matching files by filename date
@@ -58,5 +59,10 @@ class CsvAggregator(TickAggregator):
 
     def _ticker(self, state: TickerState, trade_date: str) -> CsvTicker:
         return CsvTicker(
-            self.logger, self.ticker_params, _aggregator_handler, state, trade_date
+            self.logger,
+            TickerParams(data_source=self.params.data_source),
+            _aggregator_handler,
+            state,
+            trade_date,
+            self.roll,
         )

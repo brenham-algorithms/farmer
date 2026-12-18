@@ -204,7 +204,7 @@ def main() -> int:
         print(f"{d}  {rows:>9,} rows  {note}")
 
     print(
-        "\nSet ticker_params.symbols / start_symbol in your config to the symbol values printed above."
+        "\nSet data_source.symbols / roll.start_symbol in your config to the symbol values printed above."
     )
     return 0
 

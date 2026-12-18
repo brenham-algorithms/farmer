@@ -81,11 +81,12 @@ backtests:
         data_source:
           kind: "csv"
           data_dir: "mnq_historical"
-        symbols: ["MNQU6"]
-        start_symbol: "MNQU6"
-        pct_margin: 0.05
-        abs_margin: 5000
-        min_total_volume: 20000
+          symbols: ["MNQU6"]
+          roll:
+            start_symbol: "MNQU6"
+            pct_margin: 0.05
+            abs_margin: 5000
+            min_total_volume: 20000
       strategy_params:
         kind: "absorption_bounce"
         tick_size: 0.25
@@ -103,6 +104,8 @@ backtests:
         entry_min_absorption_ratio: 0.40
 ```
 
+Historical data sources (`csv` and `questdb`) list the contract `symbols` to read and a `roll`: the replay starts on `start_symbol` and switches to whichever symbol leads cumulative volume, once total volume reaches `min_total_volume` and the lead is at least `abs_margin` contracts or `pct_margin` of the current symbol's volume. A backtest carries the active contract from each day to the next. Live data sources (`redis`, `projectx`) take a `contract_id` instead.
+
 ### Historical data from QuestDB
 
 Backtests can read trades from the QuestDB tick store that [almanac](https://github.com/brenham-algorithms/almanac) fills, instead of the CSV files. Replace the `csv` data source with:
@@ -112,9 +115,14 @@ Backtests can read trades from the QuestDB tick store that [almanac](https://git
           kind: "questdb"
           host: "192.168.100.61"   # defaults: localhost, pg_port 8812, user admin, password quest, table trades
           source: "databento"      # imported CSVs; "projectx" for recorded live ticks
+          symbols: ["MNQU6"]
+          roll:
+            ...                    # as for csv
 ```
 
-Keep `symbols` and `start_symbol` as they were. RTH-only data is stored as `MNQ.v.0` and 24-hour data under the real contracts, so the symbols choose the data set the way `data_dir` used to. Almanac returns each day in the CSV file's order, so the ticks, contract rolls and results match the CSV backtest. With `aggregation_params`, the seeding candles come from the same source as the ticks.
+Keep `symbols` and `roll` as they were. RTH-only data is stored as `MNQ.v.0` and 24-hour data under the real contracts, so the symbols choose the data set the way `data_dir` used to. Almanac returns each day in the CSV file's order, so the ticks, contract rolls and results match the CSV backtest.
+
+`aggregation_params` builds the seeding candles from its own `data_source`, which can be any of the four kinds: a backtest seeds from historical trades (normally the same source as its ticks, and then the active contract carries between the seeding and the day's ticks), and a live farmer can seed from the ProjectX API or replay trades from QuestDB. `discover.py` queries work the same way.
 
 ## Setup
 

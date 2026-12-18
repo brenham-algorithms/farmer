@@ -69,7 +69,6 @@ async def _run_backtest_async_without_seeding(
 def _run_days_without_seeding(
     config: BacktestConfig, logger: logging.Logger, data: TradeData
 ) -> List[BacktestResult]:
-    assert config.strategy.ticker_params is not None
     results: List[BacktestResult] = []
 
     persist = config.strategy.persist_across_files
@@ -95,8 +94,6 @@ def _run_days_without_seeding(
 
         if config.strategy.flatten_at_end_of_file:
             flatten_at_end_of_file(state, ticker.last_tick, logger)
-
-        config.strategy.ticker_params.start_symbol = ticker.current_symbol
 
         results.append(
             BacktestResult(
@@ -173,8 +170,6 @@ def _run_days_with_seeding(
 
         if config.strategy.flatten_at_end_of_file:
             flatten_at_end_of_file(state, ticker.last_tick, logger)
-
-        config.strategy.ticker_params.start_symbol = ticker.current_symbol
 
         results.append(
             BacktestResult(

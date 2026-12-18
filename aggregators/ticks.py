@@ -1,11 +1,11 @@
 import logging
 from datetime import date, datetime
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from api.models import AggregationParams, TickerParams
+from api.models import AggregationParams, CsvDataSource, QuestDbDataSource
 from core import Aggregator, Tick
 from strategies import Dummy
-from tickers import CsvTicker, QuestDbTicker, TickerState
+from tickers import ContractRoll, CsvTicker, QuestDbTicker, TickerState
 
 
 # Helper that floors to the nearest 5-minute mark and returns a datetime object
@@ -41,26 +41,36 @@ def _aggregator_handler(tick: Tick, logger: logging.Logger, state: TickerState) 
 
 class TickAggregator(Aggregator):
     """
-    Builds OHLCV candles by replaying historical trade ticks for each day in
-    [start_date, end_date] through a ticker, carrying the active contract
-    from one day to the next. The bucket timestamp is the floor of the tick
-    time to the nearest candle length. Subclasses list the days that have
-    data and build the ticker for one day.
+    Builds OHLCV candles by replaying the historical trades of
+    params.data_source for each day in [start_date, end_date] through a
+    ticker. The bucket timestamp is the floor of the tick time to the nearest
+    candle length. Subclasses list the days that have data and build the
+    ticker for one day.
+
+    The active contract carries from one day to the next. Pass a ContractRoll
+    to share it with a backtest run, so it also carries into the run's own
+    ticks; without one, the replay starts on roll.start_symbol.
     """
 
     def __init__(
         self,
         logger: logging.Logger,
         params: AggregationParams,
-        ticker_params: TickerParams,
         start_date: date,
         end_date: date,
+        roll: Optional[ContractRoll] = None,
     ) -> None:
+        data_source = params.data_source
+        if not isinstance(data_source, (CsvDataSource, QuestDbDataSource)):
+            raise ValueError(
+                f"{type(self).__name__} replays trades, not data_source {data_source.kind}"
+            )
+
         self.logger = logger
         self.params = params
-        self.ticker_params = ticker_params
         self.start_date = start_date
         self.end_date = end_date
+        self.roll = roll if roll is not None else ContractRoll(logger, data_source)
 
         self.candles: List[Dict[str, Any]] = []
 
@@ -85,23 +95,19 @@ class TickAggregator(Aggregator):
             candle_length=self.params.candle_length,
         )
 
-        ticker: CsvTicker | QuestDbTicker | None = None
-        for d in self._dates():
-            ticker = self._ticker(state, d.strftime("%Y%m%d"))
-            ticker.start()
+        dates = self._dates()
+        for d in dates:
+            self._ticker(state, d.strftime("%Y%m%d")).start()
 
-            # Carry forward the leader contract to the next day
-            self.ticker_params.start_symbol = ticker.current_symbol
-
-        if ticker is None:
+        if not dates:
             raise RuntimeError(
                 f"No candles produced: no days with data from {self.start_date} "
                 f"to {self.end_date}"
             )
         if not buckets:
             raise RuntimeError(
-                f"No candles produced. current_symbol={ticker.current_symbol} "
-                f"symbols={self.ticker_params.symbols} vols={ticker.symbol_volumes}"
+                f"No candles produced. current_symbol={self.roll.current_symbol} "
+                f"symbols={self.roll.symbols} vols={self.roll.symbol_volumes}"
             )
 
         # Flatten to list of dicts, sorted by time then symbol
