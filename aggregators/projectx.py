@@ -5,12 +5,13 @@ from typing import Any, Dict, List
 from projectx_client import Auth, MarketData
 
 from api.models import AggregationParams
+from core import Aggregator
 
 # retrieveBars returns at most this many bars per request
 MAX_BARS_PER_REQUEST = 20000
 
 
-class ProjectXAggregator:
+class ProjectXAggregator(Aggregator):
     def __init__(self, logger: logging.Logger, params: AggregationParams) -> None:
         if params.data_source.kind != "projectx":
             raise ValueError(
@@ -21,6 +22,7 @@ class ProjectXAggregator:
             raise ValueError(f"Unsupported unit: {params.unit}")
 
         self.logger = logger
+        self.params = params
 
         self.jwt_token = Auth(
             base_url=params.data_source.base_url,
@@ -33,8 +35,6 @@ class ProjectXAggregator:
         )
 
         self.contract_id = params.data_source.contract_id
-        self.days = params.lookback_days
-        self.candle_length = params.candle_length
         self.unit = 2
 
         self.candles: List[Dict[str, Any]] = []
@@ -47,10 +47,10 @@ class ProjectXAggregator:
 
     def _poll(self) -> None:
         now = datetime.now(timezone.utc)
-        start = now - timedelta(days=self.days)
+        start = now - timedelta(days=self.params.lookback_days)
 
         # Split the window into chunks the API can return in one request
-        chunk = timedelta(minutes=MAX_BARS_PER_REQUEST * self.candle_length)
+        chunk = timedelta(minutes=MAX_BARS_PER_REQUEST * self.params.candle_length)
         by_time: Dict[str, Dict[str, Any]] = {}
         chunk_start = start
         while chunk_start < now:
@@ -61,7 +61,7 @@ class ProjectXAggregator:
                 startTime=chunk_start.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 endTime=chunk_end.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 unit=self.unit,
-                unitNumber=self.candle_length,
+                unitNumber=self.params.candle_length,
                 limit=MAX_BARS_PER_REQUEST,
                 includePartialBar=False,
             )
@@ -71,8 +71,8 @@ class ProjectXAggregator:
 
         self.candles = sorted(by_time.values(), key=lambda bar: _parse_time(bar["t"]))
         self.logger.info(
-            f"Fetched {len(self.candles)} {self.candle_length}-minute candles "
-            f"for {self.contract_id} over {self.days} days"
+            f"Fetched {len(self.candles)} {self.params.candle_length}-minute candles "
+            f"for {self.contract_id} over {self.params.lookback_days} days"
         )
 
 

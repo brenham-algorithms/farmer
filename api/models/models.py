@@ -881,9 +881,31 @@ StrategyParams = Union[
 ]
 
 
+class ContractRollParams(BaseModel):
+    """
+    How a historical ticker picks the active contract from a day of trades
+    across several contract months (see tickers/roll.py ContractRoll). It
+    starts on start_symbol and switches to the symbol leading cumulative
+    volume once total volume reaches min_total_volume and the lead is at
+    least abs_margin contracts or pct_margin of the current symbol's volume.
+    """
+
+    start_symbol: str
+    pct_margin: float
+    abs_margin: int
+    min_total_volume: int
+
+
 class CsvDataSource(BaseModel):
+    """Daily Databento GLBX MDP3 trade files: {data_dir}/glbx-mdp3-{YYYYMMDD}.trades.csv"""
+
     kind: Literal["csv"] = "csv"
     data_dir: str
+    # Trades of other symbols are ignored
+    symbols: List[str]
+    roll: ContractRollParams
+    # Seconds to sleep between ticks, to watch a replay at human speed
+    throttle: float = 0.0
 
 
 class ProjectXDataSource(BaseModel):
@@ -913,7 +935,15 @@ class QuestDbDataSource(BaseModel):
     table: str = "trades"
     # Almanac source tag: "databento" for the imported CSVs, "projectx" for live ticks
     source: str = "databento"
+    # As in CsvDataSource. RTH data is stored as MNQ.v.0 and 24-hour data under
+    # the real contracts, so the symbols pick the data set.
+    symbols: List[str]
+    roll: ContractRollParams
+    throttle: float = 0.0
 
+
+# Replayed trades: what historical tickers and aggregators read
+HistoricalDataSource = Union[CsvDataSource, QuestDbDataSource]
 
 DataSource = Union[
     CsvDataSource, ProjectXDataSource, RedisDataSource, QuestDbDataSource
@@ -922,12 +952,6 @@ DataSource = Union[
 
 class TickerParams(BaseModel):
     data_source: DataSource
-    symbols: List[str]
-    start_symbol: str
-    pct_margin: float
-    abs_margin: int
-    min_total_volume: int
-    throttle: float = 0.0
 
 
 class AggregationParams(BaseModel):

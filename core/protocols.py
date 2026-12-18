@@ -4,6 +4,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Callable, Dict, Protocol
 
 if TYPE_CHECKING:
+    from api.models import AggregationParams
     from tickers.state import TickerState
 
     from .types import Signal, Tick
@@ -20,8 +21,13 @@ class Ticker(Protocol):
     def start(self) -> None: ...
 
 
-# Pseudo interface for anything that can aggregate candles
+# Interface for anything that builds historical OHLCV candles to seed a strategy.
+# An aggregator takes its AggregationParams (data source, lookback_days,
+# candle_length) in the constructor, and get_candles() fetches or builds the
+# candles, oldest first. Aggregators subclass this explicitly.
 class Aggregator(Protocol):
+    params: AggregationParams
+
     def get_candles(self) -> list[Dict[str, Any]]: ...
 
 

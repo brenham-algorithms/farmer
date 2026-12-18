@@ -2,11 +2,11 @@ import logging
 from pathlib import Path
 from typing import List
 
-from api.models import CsvDataSource, TickerParams
+from api.models import ContractRollParams, CsvDataSource, TickerParams
 from config import init_null_logger
 from core import Tick, Ticker
 from strategies import Dummy
-from tickers import CsvTicker, TickerState
+from tickers import ContractRoll, CsvTicker, TickerState
 
 HEADER = "ts_recv,ts_event,rtype,publisher_id,instrument_id,action,side,depth,price,size,flags,ts_in_delta,sequence,symbol"
 
@@ -15,20 +15,26 @@ def row(ts: str, action: str, side: str, price: float, size: int, symbol: str) -
     return f"{ts},{ts},0,1,1,{action},{side},0,{price},{size},0,0,0,{symbol}"
 
 
-def write_day(data_dir: Path, rows: List[str]) -> None:
-    path = data_dir / "glbx-mdp3-20261214.trades.csv"
+def write_day(data_dir: Path, rows: List[str], day: str = "20261214") -> None:
+    path = data_dir / f"glbx-mdp3-{day}.trades.csv"
     path.write_text("\n".join([HEADER, *rows]) + "\n")
 
 
-def make_params(data_dir: Path) -> TickerParams:
-    return TickerParams(
-        data_source=CsvDataSource(data_dir=str(data_dir)),
-        symbols=["MESZ6", "MESH7"],
-        start_symbol="MESZ6",
-        pct_margin=0.0,
-        abs_margin=5,
-        min_total_volume=10,
+SYMBOLS = ["MESZ6", "MESH7"]
+
+
+def make_source(data_dir: Path) -> CsvDataSource:
+    return CsvDataSource(
+        data_dir=str(data_dir),
+        symbols=SYMBOLS,
+        roll=ContractRollParams(
+            start_symbol="MESZ6", pct_margin=0.0, abs_margin=5, min_total_volume=10
+        ),
     )
+
+
+def make_params(data_dir: Path) -> TickerParams:
+    return TickerParams(data_source=make_source(data_dir))
 
 
 # A day where MESH7 takes over from MESZ6, with a non-trade and another product mixed in
@@ -88,3 +94,36 @@ def test_last_tick_is_none_when_no_trades_match(tmp_path: Path) -> None:
 
     assert calls == []
     assert csv_ticker.last_tick is None
+
+
+def test_a_shared_roll_carries_the_contract_to_the_next_day(tmp_path: Path) -> None:
+    write_day(tmp_path, ROLL_DAY)
+    # Too little volume on the next day to switch contracts either way
+    next_day = [
+        row("2026-12-15T14:30:00.0Z", "T", "B", 7000.00, 1, "MESZ6"),
+        row("2026-12-15T14:30:01.0Z", "T", "B", 7003.00, 1, "MESH7"),
+    ]
+    write_day(tmp_path, next_day, "20261215")
+    logger = init_null_logger("INFO")
+    params = make_params(tmp_path)
+
+    def run_day(day: str, roll: ContractRoll | None) -> List[str]:
+        seen: List[Tick] = []
+        CsvTicker(
+            logger,
+            params,
+            lambda tick, logger, state: seen.append(tick),
+            TickerState(strategy=Dummy()),
+            day,
+            roll,
+        ).start()
+        return [t.symbol for t in seen]
+
+    roll = ContractRoll(logger, make_source(tmp_path))
+    run_day("20261214", roll)
+    assert roll.current_symbol == "MESH7"
+    assert run_day("20261215", roll) == ["MESH7"]
+    assert roll.symbol_volumes == {"MESZ6": 1, "MESH7": 1}
+
+    # Without the run's roll, each day starts over on roll.start_symbol
+    assert run_day("20261215", None) == ["MESZ6"]

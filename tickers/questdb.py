@@ -32,7 +32,8 @@ class QuestDbTicker(Ticker):
     (split on receive time), so the ticks match CsvTicker's for the same
     date. The reader is passed in so one connection serves a whole backtest.
     start() returns after the day's last trade, and last_tick holds the
-    final tick fed to the handler.
+    final tick fed to the handler. Pass the run's ContractRoll to carry the
+    active contract over from the previous day.
     """
 
     def __init__(
@@ -43,21 +44,23 @@ class QuestDbTicker(Ticker):
         state: TickerState,
         trade_date: str,
         reader: TradeReader,
+        roll: Optional[ContractRoll] = None,
     ) -> None:
-        if params.data_source.kind != "questdb":
+        data_source = params.data_source
+        if data_source.kind != "questdb":
             raise ValueError(
-                f"Invalid data_source for QuestDbTicker: {params.data_source.kind}"
+                f"Invalid data_source for QuestDbTicker: {data_source.kind}"
             )
 
         self.logger = logger
         self.params = params
+        self.data_source = data_source
         self.handler = handler
         self.state = state
         self.trade_date = trade_date
         self.reader = reader
-        self.source = params.data_source.source
 
-        self.roll = ContractRoll(logger, params)
+        self.roll = roll if roll is not None else ContractRoll(logger, data_source)
         self.last_tick: Optional[Tick] = None
 
     @property
@@ -69,8 +72,9 @@ class QuestDbTicker(Ticker):
         return self.roll.symbol_volumes
 
     def start(self) -> None:
+        self.roll.new_day()
         for row in self.reader.iter_day(
-            self.params.symbols, self.trade_date, self.source
+            self.data_source.symbols, self.trade_date, self.data_source.source
         ):
             if not self.roll.add(row.symbol, row.size, row.t):
                 continue
@@ -82,7 +86,7 @@ class QuestDbTicker(Ticker):
                 side=row.side,
                 symbol=row.symbol,
             )
-            if self.params.throttle:
-                time.sleep(self.params.throttle)
+            if self.data_source.throttle:
+                time.sleep(self.data_source.throttle)
             self.last_tick = tick
             self.handler(tick, self.logger, self.state)

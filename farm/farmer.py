@@ -1,7 +1,7 @@
 import logging
 from typing import Optional
 
-from aggregators import ProjectXAggregator
+from aggregators import build_aggregator
 from api.models import StrategyConfig
 from core import Ticker
 from core.journal import Journal, JournalingHandler
@@ -25,9 +25,9 @@ class Farmer:
 
         self.candles = []
         if strategy_conf.aggregation_params is not None:
-            self.candles = ProjectXAggregator(
-                logger, strategy_conf.aggregation_params
-            ).get_candles()
+            # Seeding candles from the ProjectX API, or from replayed trades
+            # (e.g. the QuestDB that almanac records)
+            self.candles = build_aggregator(strategy_conf, logger).get_candles()
 
         self.strategy = build_strategy(strategy_conf, logger, self.candles)
 

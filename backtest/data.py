@@ -6,10 +6,15 @@ from typing import Callable, Optional
 from almanac import TradeReader
 
 from aggregators import CsvAggregator, QuestDbAggregator
-from aggregators.ticks import TickAggregator
-from api.models import AggregationParams, TickerParams
-from core import Tick
-from tickers import CsvTicker, QuestDbTicker, TickerState, open_trade_reader
+from api.models import AggregationParams, CsvDataSource, QuestDbDataSource, TickerParams
+from core import Aggregator, Tick
+from tickers import (
+    ContractRoll,
+    CsvTicker,
+    QuestDbTicker,
+    TickerState,
+    open_trade_reader,
+)
 
 
 class TradeData:
@@ -18,24 +23,30 @@ class TradeData:
     QuestDB, as ticker_params.data_source says. The QuestDB connection is
     opened once and shared by every day's ticker and aggregator, so use this
     as a context manager.
+
+    The run has one ContractRoll, shared by every day's ticker and by the
+    aggregators that seed from the same data source, so the active contract
+    carries from each day to the next.
     """
 
     def __init__(self, logger: logging.Logger, ticker_params: TickerParams) -> None:
-        self.logger = logger
-        self.ticker_params = ticker_params
-
         data_source = ticker_params.data_source
-        self.reader: Optional[TradeReader] = None
-        if data_source.kind == "questdb":
-            self.reader = open_trade_reader(data_source)
-        elif data_source.kind != "csv":
+        if not isinstance(data_source, (CsvDataSource, QuestDbDataSource)):
             raise ValueError(
                 f"Unsupported data_source for backtesting: {data_source.kind}"
             )
 
+        self.logger = logger
+        self.ticker_params = ticker_params
+        self.data_source = data_source
+        self.roll = ContractRoll(logger, data_source)
+        self.reader: Optional[TradeReader] = None
+        if isinstance(data_source, QuestDbDataSource):
+            self.reader = open_trade_reader(data_source)
+
     def _csv_path(self, bt_date: str) -> Path:
-        data_dir = getattr(self.ticker_params.data_source, "data_dir", "")
-        return Path(f"{data_dir}/glbx-mdp3-{bt_date}.trades.csv")
+        assert isinstance(self.data_source, CsvDataSource)
+        return Path(f"{self.data_source.data_dir}/glbx-mdp3-{bt_date}.trades.csv")
 
     def has_day(self, bt_date: str) -> bool:
         # RTH-only data sets have no trades for Sundays or exchange holidays
@@ -46,11 +57,11 @@ class TradeData:
                 return False
             return True
 
-        source = getattr(self.ticker_params.data_source, "source", "")
-        if not self.reader.has_day(self.ticker_params.symbols, bt_date, source):
+        assert isinstance(self.data_source, QuestDbDataSource)
+        symbols, source = self.data_source.symbols, self.data_source.source
+        if not self.reader.has_day(symbols, bt_date, source):
             self.logger.warning(
-                f"No trades in QuestDB for {bt_date} ({source}, "
-                f"{self.ticker_params.symbols}), skipping"
+                f"No trades in QuestDB for {bt_date} ({source}, {symbols}), skipping"
             )
             return False
         return True
@@ -62,30 +73,49 @@ class TradeData:
         bt_date: str,
     ) -> CsvTicker | QuestDbTicker:
         if self.reader is None:
-            return CsvTicker(self.logger, self.ticker_params, handler, state, bt_date)
+            return CsvTicker(
+                self.logger, self.ticker_params, handler, state, bt_date, self.roll
+            )
         return QuestDbTicker(
-            self.logger, self.ticker_params, handler, state, bt_date, self.reader
+            self.logger,
+            self.ticker_params,
+            handler,
+            state,
+            bt_date,
+            self.reader,
+            self.roll,
         )
 
     def aggregator(
         self, params: AggregationParams, start_date: date, end_date: date
-    ) -> TickAggregator:
-        if self.reader is None:
-            return CsvAggregator(
-                self.logger, params, self.ticker_params, start_date, end_date
+    ) -> Aggregator:
+        if params.data_source == self.data_source:
+            # The run's own trades: share the connection and the active contract
+            if self.reader is None:
+                return CsvAggregator(
+                    self.logger, params, start_date, end_date, self.roll
+                )
+            return QuestDbAggregator(
+                self.logger, params, start_date, end_date, self.reader, self.roll
             )
-        return QuestDbAggregator(
-            self.logger, params, self.ticker_params, start_date, end_date, self.reader
+
+        # Other historical trades start from their own roll.start_symbol
+        kind = params.data_source.kind
+        if kind == "csv":
+            return CsvAggregator(self.logger, params, start_date, end_date)
+        if kind == "questdb":
+            return QuestDbAggregator(self.logger, params, start_date, end_date)
+        raise ValueError(
+            f"Unsupported aggregation data_source for backtesting: {kind} "
+            "(seeding candles must come from historical trades)"
         )
 
     def label(self, bt_date: str) -> str:
         """Where a day's trades came from, for BacktestResult.trades_file."""
         if self.reader is None:
             return str(self._csv_path(bt_date))
-        data_source = self.ticker_params.data_source
-        table = getattr(data_source, "table", "")
-        source = getattr(data_source, "source", "")
-        return f"questdb:{table}/{source}/{bt_date}"
+        assert isinstance(self.data_source, QuestDbDataSource)
+        return f"questdb:{self.data_source.table}/{self.data_source.source}/{bt_date}"
 
     def close(self) -> None:
         if self.reader is not None:
