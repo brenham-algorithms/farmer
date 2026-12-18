@@ -3,6 +3,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator, List, Sequence
 
+import pytest
 from almanac import TradeReader, TradeRow
 from almanac.verify import farmer_ticks
 
@@ -136,3 +137,17 @@ def test_questdb_aggregator_tries_every_day_in_the_range(tmp_path: Path) -> None
     aggregator.get_candles()
 
     assert [c[1] for c in reader.calls] == ["20261212", "20261213", "20261214"]
+
+
+def test_aggregator_with_no_days_says_so(tmp_path: Path) -> None:
+    params = make_params(tmp_path)
+    agg = AggregationParams(
+        data_source=params.data_source, lookback_days=1, candle_length=5
+    )
+    # The CSV data dir has no files in the range
+    aggregator = CsvAggregator(
+        init_null_logger("INFO"), agg, params, date(2026, 12, 12), date(2026, 12, 14)
+    )
+
+    with pytest.raises(RuntimeError, match="no days with data"):
+        aggregator.get_candles()

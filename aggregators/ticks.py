@@ -3,7 +3,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List
 
 from api.models import AggregationParams, TickerParams
-from core import Tick
+from core import Aggregator, Tick
 from strategies import Dummy
 from tickers import CsvTicker, QuestDbTicker, TickerState
 
@@ -39,7 +39,7 @@ def _aggregator_handler(tick: Tick, logger: logging.Logger, state: TickerState) 
         rec["v"] += tick.size
 
 
-class TickAggregator:
+class TickAggregator(Aggregator):
     """
     Builds OHLCV candles by replaying historical trade ticks for each day in
     [start_date, end_date] through a ticker, carrying the active contract
@@ -85,6 +85,7 @@ class TickAggregator:
             candle_length=self.params.candle_length,
         )
 
+        ticker: CsvTicker | QuestDbTicker | None = None
         for d in self._dates():
             ticker = self._ticker(state, d.strftime("%Y%m%d"))
             ticker.start()
@@ -92,6 +93,11 @@ class TickAggregator:
             # Carry forward the leader contract to the next day
             self.ticker_params.start_symbol = ticker.current_symbol
 
+        if ticker is None:
+            raise RuntimeError(
+                f"No candles produced: no days with data from {self.start_date} "
+                f"to {self.end_date}"
+            )
         if not buckets:
             raise RuntimeError(
                 f"No candles produced. current_symbol={ticker.current_symbol} "

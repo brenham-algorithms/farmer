@@ -6,9 +6,8 @@ from typing import Callable, Optional
 from almanac import TradeReader
 
 from aggregators import CsvAggregator, QuestDbAggregator
-from aggregators.ticks import TickAggregator
 from api.models import AggregationParams, TickerParams
-from core import Tick
+from core import Aggregator, Tick
 from tickers import CsvTicker, QuestDbTicker, TickerState, open_trade_reader
 
 
@@ -69,7 +68,7 @@ class TradeData:
 
     def aggregator(
         self, params: AggregationParams, start_date: date, end_date: date
-    ) -> TickAggregator:
+    ) -> Aggregator:
         if self.reader is None:
             return CsvAggregator(
                 self.logger, params, self.ticker_params, start_date, end_date
