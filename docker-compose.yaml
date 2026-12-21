@@ -37,10 +37,16 @@
 x-farmer: &farmer
   image: farmer
   build: .
-  # Every farmer logs to data/logs/{name}/ as well as stdout, and writes structured
-  # events (fills, trades, session summaries) to data/journal/{name}/{date}.jsonl
+  # Every farmer logs to data/logs/{name}/ as well as stdout, writes structured
+  # events (fills, trades, signals, session summaries) to data/journal/{name}/{date}.jsonl
+  # and publishes the same events to Redis channel farmer:events:{name}
   entrypoint:
-    ["python", "farm.py", "--log-dir", "/app/data/logs", "--journal-dir", "/app/data/journal"]
+    [
+      "python", "farm.py",
+      "--log-dir", "/app/data/logs",
+      "--journal-dir", "/app/data/journal",
+      "--events-redis", "redis:6379",
+    ]
   volumes:
     - ./config.yaml:/app/config.yaml:ro
     - ./data:/app/data
