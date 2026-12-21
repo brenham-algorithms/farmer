@@ -4,7 +4,7 @@ from typing import Optional
 from aggregators import build_aggregator
 from api.models import StrategyConfig
 from core import Ticker
-from core.journal import Journal, JournalingHandler
+from core.journal import Journal, JournalingHandler, journal_signals
 from order_managers import ProjectXOrderManager
 from strategies import build_strategy
 from tickers import ProjectXTicker, RedisTicker, TickerState
@@ -35,6 +35,8 @@ class Farmer:
         self.journal = journal or Journal.null()
         if hasattr(self.strategy, "journal"):
             self.strategy.journal = self.journal
+        if self.journal.enabled:
+            journal_signals(self.strategy, self.journal)
 
         live_handler = self.strategy.get_live_handler()
         self.journaling: Optional[JournalingHandler] = None

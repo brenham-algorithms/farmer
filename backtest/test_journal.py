@@ -342,3 +342,96 @@ def test_session_open() -> None:
     assert session_open(date(2026, 11, 23)) == datetime(
         2026, 11, 22, 17, 0, tzinfo=CHICAGO
     )
+
+
+class FakePublisher:
+    def __init__(self, fail: bool = False) -> None:
+        self.messages: List[tuple] = []
+        self.fail = fail
+
+    def __call__(self, channel: str, message: str) -> int:
+        if self.fail:
+            raise ConnectionError("redis down")
+        self.messages.append((channel, message))
+        return 1
+
+
+def test_publisher_gets_same_json_as_file(tmp_path: Path) -> None:
+    pub = FakePublisher()
+    journal = Journal(str(tmp_path), farmer="mnq_x", publisher=pub, logger=LOG)
+    journal.record("start", T0, strategy="noise_area")
+    journal.record("custom", T0 + timedelta(minutes=1), value=float("nan"))
+
+    lines = (tmp_path / "2026-11-23.jsonl").read_text().splitlines()
+    assert [m for _, m in pub.messages] == lines
+    assert {c for c, _ in pub.messages} == {"farmer:events:mnq_x"}
+    assert json.loads(pub.messages[1][1])["value"] is None
+
+
+def test_publisher_only_journal_is_enabled(tmp_path: Path) -> None:
+    pub = FakePublisher()
+    journal = Journal(None, farmer="f", publisher=pub, logger=LOG)
+    assert journal.enabled
+    journal.record("start", T0)
+    assert len(pub.messages) == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_publish_failure_still_writes_file_and_logs_once(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    logger = logging.getLogger("journal_publish_test")
+    pub = FakePublisher(fail=True)
+    journal = Journal(str(tmp_path), farmer="f", publisher=pub, logger=logger)
+    with caplog.at_level(logging.INFO, logger="journal_publish_test"):
+        journal.record("a", T0)
+        journal.record("b", T0)
+        pub.fail = False
+        journal.record("c", T0)
+
+    assert [e["type"] for e in read(tmp_path / "2026-11-23.jsonl")] == ["a", "b", "c"]
+    assert len(pub.messages) == 1
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert any("again" in r.getMessage() for r in caplog.records)
+
+
+def test_journal_signals_records_returned_signals(tmp_path: Path) -> None:
+    from core.journal import journal_signals
+    from core.types import Signal
+
+    class Strat:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def check(self, tick: Tick, **kwargs: Any) -> Signal | None:
+            self.n += 1
+            if self.n == 2:
+                return Signal(
+                    timestamp=tick.t,
+                    direction="LONG",
+                    entry=tick.price,
+                    size=2,
+                    profit_target=21010.0,
+                    stop_target=20990.0,
+                )
+            return None
+
+    pub = FakePublisher()
+    journal = Journal(str(tmp_path), farmer="f", publisher=pub, logger=LOG)
+    strat = Strat()
+    journal_signals(strat, journal)
+
+    results = [strat.check(tick(m, 21000.0), in_position=False) for m in range(3)]
+    assert results[0] is None and results[2] is None
+    assert results[1] is not None and results[1].size == 2
+
+    events = read(tmp_path / "2026-11-23.jsonl")
+    assert len(events) == 1
+    e = events[0]
+    assert e["type"] == "signal" and e["kind"] == "Signal"
+    assert e["direction"] == "LONG" and e["size"] == 2
+    assert e["entry"] == 21000.0 and e["stop_target"] == 20990.0
+    assert e["symbol"] == "MNQZ6"
+    assert "timestamp" not in e
+    assert len(pub.messages) == 1

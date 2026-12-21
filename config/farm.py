@@ -54,3 +54,11 @@ class FarmSettings(BaseModel):
             default=None,
             help="Write a JSONL journal per trading session to {journal-dir}/{name}/",
         )
+
+        parser.add_argument(
+            "--events-redis",
+            type=str,
+            default=None,
+            metavar="HOST[:PORT]",
+            help="Also publish journal events to Redis channel farmer:events:{name}",
+        )

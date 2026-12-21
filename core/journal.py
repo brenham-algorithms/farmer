@@ -11,6 +11,14 @@ Events every farmer writes:
 Strategies can write their own events with journal.record(type, t, **fields), e.g.
 day_type_monitor's day_type_change / day_type_snapshot / day_type_summary.
 
+  - signal: the strategy's check() returned a signal (journal_signals), whether or not
+    the handler acted on it.
+
+With a publisher, every event is also published as the same JSON line to the Redis
+channel farmer:events:{farmer} (events_channel), for the coach and anything else that
+wants the events live. Publishing never raises: a failure is logged and the event is
+still written to the file.
+
 Fills are reconstructed by JournalingHandler, which wraps a strategy's handler and
 compares state.position and state.total_pnl before and after each tick, so no strategy
 or Position code needs to know about the journal. Fills and trades are the source of
@@ -24,7 +32,7 @@ import json
 import logging
 import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import date, datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
@@ -35,6 +43,17 @@ if TYPE_CHECKING:
     from tickers import TickerState
 
 Handler = Callable[[Tick, logging.Logger, "TickerState"], None]
+
+# publish(channel, message), e.g. redis.Redis.publish
+Publisher = Callable[[str, str], Any]
+
+EVENTS_CHANNEL_PREFIX = "farmer:events:"
+
+_log = logging.getLogger(__name__)
+
+
+def events_channel(farmer: str) -> str:
+    return f"{EVENTS_CHANNEL_PREFIX}{farmer}"
 
 
 def _iso(t: datetime) -> str:
@@ -64,13 +83,24 @@ def _clean(value: Any) -> Any:
 
 class Journal:
     """
-    Appends events to {journal_dir}/{trade_date}.jsonl. With journal_dir=None every
-    call is a no-op, so strategies can always call record() (backtests pass no journal).
+    Appends events to {journal_dir}/{trade_date}.jsonl and, with a publisher, publishes
+    them to events_channel(farmer). With neither every call is a no-op, so strategies
+    can always call record() (backtests pass no journal).
     """
 
-    def __init__(self, journal_dir: Optional[str], farmer: str = "") -> None:
+    def __init__(
+        self,
+        journal_dir: Optional[str],
+        farmer: str = "",
+        publisher: Optional[Publisher] = None,
+        logger: Optional[logging.Logger] = None,
+    ) -> None:
         self.journal_dir = journal_dir
         self.farmer = farmer
+        self.publisher = publisher
+        self.channel = events_channel(farmer)
+        self.logger = logger or _log
+        self._publish_failing = False
         if journal_dir:
             os.makedirs(journal_dir, exist_ok=True)
 
@@ -80,14 +110,14 @@ class Journal:
 
     @property
     def enabled(self) -> bool:
-        return self.journal_dir is not None
+        return self.journal_dir is not None or self.publisher is not None
 
     def path_for(self, d: date) -> str:
         assert self.journal_dir is not None
         return os.path.join(self.journal_dir, f"{d.isoformat()}.jsonl")
 
     def record(self, type: str, t: datetime, **fields: Any) -> None:
-        if not self.journal_dir:
+        if not self.enabled:
             return
         d = trade_date(t)
         event = {
@@ -98,10 +128,61 @@ class Journal:
             **_clean(fields),
         }
         line = json.dumps(event, default=_json_default, allow_nan=False)
-        # Open per event: there are only a handful per session, and this survives
-        # anything happening to the file between events
-        with open(self.path_for(d), "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        # Publish first: a file write that fails shouldn't also cost the live event
+        if self.publisher is not None:
+            self._publish(line)
+        if self.journal_dir:
+            # Open per event: there are only a handful per session, and this survives
+            # anything happening to the file between events
+            with open(self.path_for(d), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+
+    def _publish(self, line: str) -> None:
+        assert self.publisher is not None
+        try:
+            self.publisher(self.channel, line)
+        except Exception as e:
+            # Log once per outage, not on every event while Redis is down
+            if not self._publish_failing:
+                self.logger.error(f"journal: publish to {self.channel} failed: {e}")
+            self._publish_failing = True
+            return
+        if self._publish_failing:
+            self.logger.info(f"journal: publishing to {self.channel} again")
+            self._publish_failing = False
+
+
+def journal_signals(strategy: Any, journal: Journal) -> None:
+    """
+    Wrap strategy.check so every signal it returns is journaled as a "signal" event
+    (with the signal class name as kind, e.g. Signal or AddSignal). Handlers look up
+    strategy.check on the instance, so they call the wrapper without knowing about it.
+    """
+    check = strategy.check
+
+    def journaled_check(tick: Tick, *args: Any, **kwargs: Any) -> Any:
+        result = check(tick, *args, **kwargs)
+        if result is not None:
+            try:
+                fields = (
+                    asdict(result)
+                    if is_dataclass(result) and not isinstance(result, type)
+                    else {}
+                )
+                fields.pop("timestamp", None)
+                journal.record(
+                    "signal",
+                    tick.t,
+                    kind=type(result).__name__,
+                    symbol=tick.symbol,
+                    price=tick.price,
+                    **fields,
+                )
+            except Exception:
+                journal.logger.exception("journal: failed to record a signal")
+        return result
+
+    strategy.check = journaled_check
 
 
 # (price, size) for each entry, oldest first
