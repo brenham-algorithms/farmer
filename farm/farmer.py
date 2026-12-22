@@ -9,6 +9,8 @@ from order_managers import ProjectXOrderManager
 from strategies import build_strategy
 from tickers import ProjectXTicker, RedisTicker, TickerState
 
+from .stale import SkipTicksBefore
+
 
 class Farmer:
     def __init__(
@@ -43,6 +45,8 @@ class Farmer:
         if self.journal.enabled:
             self.journaling = JournalingHandler(live_handler, self.journal)
             live_handler = self.journaling
+        # Outermost, so stale ticks reach neither the strategy nor the journal
+        live_handler = SkipTicksBefore(live_handler)
 
         self.order_manager = None
         if (

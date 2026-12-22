@@ -435,3 +435,43 @@ def test_journal_signals_records_returned_signals(tmp_path: Path) -> None:
     assert e["symbol"] == "MNQZ6"
     assert "timestamp" not in e
     assert len(pub.messages) == 1
+
+
+def test_resumed_position_is_a_resume_event_not_a_fill(tmp_path: Path) -> None:
+    journal = Journal(str(tmp_path), farmer="mes_daily_ibs")
+    opened = datetime(2026, 11, 20, tzinfo=timezone.utc)
+
+    def resume(tk: Tick, state: TickerState) -> None:
+        state.position = Position(
+            timestamp=opened,
+            direction="SHORT",
+            entries=[Entry(price=21000.0, size=1)],
+            tick_size=TICK_SIZE,
+            tick_value=TICK_VALUE,
+            stop_loss=21100.0,
+            resumed=True,
+        )
+
+    def close(tk: Tick, state: TickerState) -> None:
+        assert state.position is not None
+        state.total_pnl += state.position.close(tk.price)
+        state.position = None
+
+    handler = JournalingHandler(
+        scripted({0: resume, 2: close}), journal, now=lambda: T0
+    )
+    state = TickerState(strategy=None)  # type: ignore[arg-type]
+    for i, price in enumerate([21040.0, 21030.0, 20990.0]):
+        handler(tick(i, price), LOG, state)
+
+    events = read(tmp_path / "2026-11-23.jsonl")
+    assert [e["type"] for e in events] == ["resume", "fill", "trade"]
+    r = events[0]
+    assert r["avg_price"] == 21000.0 and r["price"] == 21040.0
+    assert r["opened"] == "2026-11-20T00:00:00Z" and r["stop_loss"] == 21100.0
+    assert events[1]["action"] == "close"
+    # The trade's PnL counts from the original entry: 10 points short = 40 ticks x $0.50
+    trade = events[2]
+    assert trade["trade_id"] == r["trade_id"]
+    assert trade["pnl"] == 20.0 and trade["avg_entry"] == 21000.0
+    assert trade["opened"] == "2026-11-20T00:00:00Z"

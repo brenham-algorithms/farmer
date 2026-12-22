@@ -5,6 +5,8 @@ file per trading session (core.session.trade_date, dated by tick time).
 Events every farmer writes:
   - start / stop: the process started (with the strategy params) or stopped.
   - fill: open, add, cut or close of the paper (or live) position.
+  - resume: a paper position restored after a restart with its original entry
+    (Position.resumed), not a new fill. Its trade's PnL counts from that entry.
   - trade: a position went back to flat (round-trip summary).
   - session_summary: written when the first tick of the next session arrives.
 
@@ -472,13 +474,42 @@ class JournalingHandler:
                 self._entry(tick, after, added, "add")  # type: ignore[arg-type]
 
         if after is not None and not same:
-            self._entry(tick, after, after.entries, "open")
+            if after.position.resumed:
+                self._resume(tick, after)
+            else:
+                self._entry(tick, after, after.entries, "open")
 
         if pnl != 0.0:
             # PnL with no position change: the handler booked it some other way
             assert self.session is not None
             self.session.on_pnl(pnl)
             self.journal.record("pnl", tick.t, pnl=pnl, note="no position change")
+
+    def _resume(self, tick: Tick, snap: _PositionSnapshot) -> None:
+        assert self.session is not None
+        position = snap.position
+        self.trade = _OpenTrade(
+            trade_id=self.next_trade_id,
+            direction=snap.direction,
+            opened=position.timestamp,
+            max_contracts=snap.contracts,
+            entries=list(snap.entries),
+        )
+        self.next_trade_id += 1
+        self.session.max_contracts = max(self.session.max_contracts, snap.contracts)
+        self.journal.record(
+            "resume",
+            tick.t,
+            direction=snap.direction,
+            contracts=snap.contracts,
+            avg_price=round(_avg(snap.entries), 6),
+            opened=position.timestamp,
+            stop_loss=position.stop_loss or None,
+            take_profit=position.take_profit or None,
+            price=tick.price,
+            trade_id=self.trade.trade_id,
+            symbol=tick.symbol,
+        )
 
     def _entry(
         self, tick: Tick, snap: _PositionSnapshot, added: Entries, action: str

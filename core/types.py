@@ -41,6 +41,9 @@ class Position:
     unwinding: bool = False
     order_manager: Optional[Any] = field(default=None, repr=False)
     use_brackets: bool = False
+    # A paper position restored after a restart with its original entry, not a new fill
+    # (the journal writes a resume event for it)
+    resumed: bool = False
 
     def __post_init__(self) -> None:
         if self.order_manager and self.entries:
