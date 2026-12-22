@@ -52,6 +52,16 @@ class _Pending:
     atr: Optional[float]  # For the stop of a new position
 
 
+@dataclass
+class _Resume:
+    """The position the replayed rules hold, to re-enter after a restart."""
+
+    direction: int  # 1 long, -1 short
+    stop: float
+    entry: float  # The replayed fill: the open of the day it was entered
+    opened: date  # That day (UTC)
+
+
 class DailyReversal:
     """
     Daily mean reversion on equity index futures, held for days. Two published rules:
@@ -76,6 +86,10 @@ class DailyReversal:
 
     With resume_on_start, the rules are replayed over the history on start and the position
     they hold is entered at the first weekday tick, unless price is already beyond its stop.
+    With no order manager (paper) it keeps the replayed entry price and date, so its PnL is
+    the same as if the farmer had never stopped, and it is marked resumed (the journal
+    writes a resume event, not a new fill). With an order manager the farmer flattened the
+    real position on shutdown, so it is a real new entry at the current price.
     """
 
     def __init__(
@@ -115,7 +129,7 @@ class DailyReversal:
         self._current: Optional[DailyBar] = None  # The bar in progress
         self.pending: Optional[_Pending] = None
         self._stopped_on: Optional[date] = None
-        self.resume: Optional[Tuple[int, float]] = None  # (direction, stop) to re-enter
+        self.resume: Optional[_Resume] = None
 
         self._seed(candles)
         if params.resume_on_start:
@@ -127,21 +141,24 @@ class DailyReversal:
         decision from the last close, which overrides it."""
         name = {1: "LONG", -1: "SHORT", 0: "flat"}
         rule = self.rule.upper()
-        held = 0 if self.resume is None else self.resume[0]
+        held = 0 if self.resume is None else self.resume.direction
         pending = self.pending
         if pending is None or pending.target == held:
             if self.resume is not None:
-                d, stop = self.resume
+                r = self.resume
                 self.logger.info(
-                    f"DAILY {rule} resuming {name[d]} (stop {stop}) at the first "
-                    "weekday tick, unless price is already beyond the stop"
+                    f"DAILY {rule} resuming {name[r.direction]} (entered {r.opened} at "
+                    f"{r.entry}, stop {r.stop}) at the first weekday tick, unless price "
+                    "is already beyond the stop"
                 )
             else:
                 self.logger.info(f"DAILY {rule} flat, nothing pending")
             return
         if self.resume is not None:
-            d, stop = self.resume
-            was = f"replayed position {name[d]} (stop {stop}) is overridden: "
+            r = self.resume
+            was = (
+                f"replayed position {name[r.direction]} (stop {r.stop}) is overridden: "
+            )
         else:
             was = ""
         if pending.target == 0:
@@ -383,9 +400,9 @@ class DailyReversal:
                 "no entries until then"
             )
 
-    def _replay(self) -> Tuple[Optional[Tuple[int, float]], Optional[_Pending]]:
+    def _replay(self) -> Tuple[Optional[_Resume], Optional[_Pending]]:
         """Run the rules over the history; returns the position to resume and the pending decision."""
-        pos, stop = 0, 0.0
+        pos, stop, entry, opened = 0, 0.0, 0.0, date.min
         pending: Optional[_Pending] = None
         bars = self.bars
         for i, bar in enumerate(bars + ([self._current] if self._current else [])):
@@ -394,6 +411,7 @@ class DailyReversal:
                 break  # The pending decision fills at the next weekday tick
             if pending is not None and pending.target != pos:
                 pos = pending.target
+                entry, opened = bar.open, bar.day
                 if pos and pending.atr is not None:
                     stop = self.stop_for(pos, bar.open, pending.atr)
             pending = None
@@ -406,7 +424,8 @@ class DailyReversal:
                     self._stopped_on = bar.day
             if not in_progress:
                 pending = self.decide(bars[: i + 1], pos, stopped)
-        return ((pos, stop) if pos else None), pending
+        resume = _Resume(pos, stop, entry, opened) if pos else None
+        return resume, pending
 
     # Per tick
 
@@ -489,17 +508,29 @@ def _enter(
     tick: Tick,
     direction: int,
     stop: float,
+    resume: Optional[_Resume] = None,
 ) -> None:
     name = "LONG" if direction > 0 else "SHORT"
-    logger.info(f"DAILY {strategy.rule.upper()} {name} at {tick.price} sl={stop}")
+    rule = strategy.rule.upper()
+    timestamp, price = tick.t, tick.price
+    if resume is not None and state.order_manager is None:
+        # Paper: carry on with the replayed position as if never stopped
+        timestamp = datetime.combine(resume.opened, datetime.min.time(), timezone.utc)
+        price = resume.entry
+        logger.info(
+            f"DAILY {rule} resumed {name} entered {resume.opened} at {price} sl={stop}"
+        )
+    else:
+        logger.info(f"DAILY {rule} {name} at {price} sl={stop}")
     state.position = Position(
-        timestamp=tick.t,
+        timestamp=timestamp,
         direction=name,
-        entries=[Entry(price=tick.price, size=strategy.num_contracts)],
+        entries=[Entry(price=price, size=strategy.num_contracts)],
         tick_size=strategy.tick_size,
         tick_value=strategy.tick_value,
         stop_loss=stop,
         order_manager=state.order_manager,
+        resumed=resume is not None and state.order_manager is None,
     )
 
 
@@ -520,16 +551,16 @@ def daily_reversal_handler(
         current = _direction(state.position)
         target, stop = current, None
         resume, strategy.resume = strategy.resume, None
+        resuming: Optional[_Resume] = None
         if resume is not None and state.position is None:
-            direction, resume_stop = resume
-            beyond = (direction > 0 and tick.price <= resume_stop) or (
-                direction < 0 and tick.price >= resume_stop
+            beyond = (resume.direction > 0 and tick.price <= resume.stop) or (
+                resume.direction < 0 and tick.price >= resume.stop
             )
             if not beyond:
-                target, stop = direction, resume_stop
+                target, stop, resuming = resume.direction, resume.stop, resume
         pending, strategy.pending = strategy.pending, None
         if pending is not None and pending.target != target:
-            target, stop = pending.target, None
+            target, stop, resuming = pending.target, None, None
             if target != 0 and pending.atr is not None:
                 stop = strategy.stop_for(target, tick.price, pending.atr)
 
@@ -537,7 +568,7 @@ def daily_reversal_handler(
             if state.position is not None:
                 _exit(state, logger, tick, tick.price, "exit")
             if target != 0 and stop is not None:
-                _enter(state, logger, strategy, tick, target, stop)
+                _enter(state, logger, strategy, tick, target, stop, resuming)
 
     position = state.position
     if position is not None:

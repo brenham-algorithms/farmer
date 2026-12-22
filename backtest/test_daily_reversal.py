@@ -10,7 +10,7 @@ from api.models import DailyReversalParams
 from config import init_null_logger
 from core.types import Tick
 from strategies import DailyReversal
-from strategies.daily_reversal import DailyBar, daily_reversal_handler
+from strategies.daily_reversal import DailyBar, _Resume, daily_reversal_handler
 from tickers import TickerState
 
 # 2026-06-01 is a Monday
@@ -244,14 +244,47 @@ def test_resume_reenters_the_held_position(tmp_path: Path) -> None:
     path.write_text(json.dumps({"bars": raw}))
 
     strategy = make(history_file=str(path))
-    assert strategy.resume == (1, 66.0)  # Stop from day 5's open: 96 - 3 x ATR 10
+    # Long from day 5's open of 96, stop 96 - 3 x ATR 10
+    assert strategy.resume == _Resume(1, 66.0, 96.0, days[5])
     state = run(strategy, [tick(days[6], 0.01, 95)])
     assert state.position is not None and state.position.direction == "LONG"
     assert state.position.stop_loss == 66.0
+    # Paper: the replayed entry, not the restart tick's price
+    assert state.position.resumed
+    assert state.position.entries[0].price == 96.0
+    assert state.position.timestamp.date() == days[5]
 
     # Already through the stop at restart: not re-entered
     state = run(make(history_file=str(path)), [tick(days[6], 0.01, 60)])
     assert state.position is None
+
+
+class _FakeOrderManager:
+    def __init__(self) -> None:
+        self.entered: List[Tuple[str, int]] = []
+
+    def enter_position(self, direction: str, size: int, **kwargs: Any) -> None:
+        self.entered.append((direction, size))
+
+
+def test_resume_with_an_order_manager_is_a_real_entry_at_the_tick(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "history.json"
+    days = weekdays(7)
+    write_history(path, [(d, 100.0) for d in days[:4]])
+    raw = json.loads(path.read_text())["bars"]
+    raw.append(DailyBar(days[4], 100, 105, 95, 96, 1e6, "databento").to_json())
+    raw.append(DailyBar(days[5], 96, 99, 94, 94.5, 1e6, "databento").to_json())
+    path.write_text(json.dumps({"bars": raw}))
+
+    om = _FakeOrderManager()
+    strategy = make(history_file=str(path))
+    state = TickerState(strategy=strategy, order_manager=om)  # type: ignore[arg-type]
+    run(strategy, [tick(days[6], 0.01, 95)], state)
+    assert state.position is not None and not state.position.resumed
+    assert state.position.entries[0].price == 95
+    assert om.entered == [("LONG", 1)]
 
 
 def test_decision_pending_at_restart_fills_at_the_next_tick(tmp_path: Path) -> None:
@@ -292,7 +325,7 @@ def test_resume_overridden_by_the_last_close_stays_flat_and_says_so(
     )
     with caplog.at_level(logging.INFO, logger=logger.name):
         strategy = DailyReversal(logger, [], params)
-    assert strategy.resume is not None and strategy.resume[0] == 1
+    assert strategy.resume is not None and strategy.resume.direction == 1
     assert strategy.pending is not None and strategy.pending.target == 0
     assert "overridden" in caplog.text and "stays flat" in caplog.text
     assert "resuming" not in caplog.text
