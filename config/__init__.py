@@ -1,4 +1,5 @@
 from .backtest import BacktestSettings
+from .coach import load_coach_settings
 from .discover import DiscoverSettings
 from .farm import FarmSettings
 from .logging import (
@@ -18,4 +19,5 @@ __all__ = [
     "init_strucutred_logger",
     "init_null_logger",
     "log_with_color",
+    "load_coach_settings",
 ]

@@ -6,6 +6,9 @@ from .models import (
     BacktestConfig,
     BacktestResponse,
     BacktestResult,
+    CoachAccountType,
+    CoachSettings,
+    CoachSizing,
     ContractRollParams,
     CsvDataSource,
     DailyReversalParams,
@@ -82,4 +85,7 @@ __all__ = [
     "BacktestResponse",
     "ProjectXOrderManagerParams",
     "OrderManagerParams",
+    "CoachAccountType",
+    "CoachSizing",
+    "CoachSettings",
 ]
