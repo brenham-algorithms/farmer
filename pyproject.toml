@@ -39,6 +39,7 @@ build-backend = "setuptools.build_meta"
 include = [
     "api*",
     "calculations*",
+    "coach*",
     "config*",
     "core*",
     "farm*",

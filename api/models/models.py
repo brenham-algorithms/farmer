@@ -1041,3 +1041,32 @@ class BacktestResponse(BaseModel):
     backtest_name: str
     total_pnl: float
     results: List[BacktestResult]
+
+
+# Coach
+
+
+class CoachAccountType(BaseModel):
+    """An account type you trade and the most you trade on it."""
+
+    name: str  # e.g. "25k PA"
+    max_micros: int  # 10 micros = 1 mini
+
+
+class CoachSizing(BaseModel):
+    """
+    General sizing hints only: the coach doesn't track balances. A zone trade starts
+    with start_micros and scales in up to a total that shrinks when volatility (ATR
+    against its median) is high.
+    """
+
+    accounts: List[CoachAccountType] = []
+    start_micros: int = 1
+    # ATR / its median at or above size_down_above: size down; at or below
+    # size_up_below: normal-to-quiet conditions, full size is fine
+    size_down_above: float = 1.3
+    size_up_below: float = 0.8
+
+
+class CoachSettings(BaseModel):
+    sizing: CoachSizing = CoachSizing()
