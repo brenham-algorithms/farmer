@@ -271,6 +271,17 @@ class NoiseArea:
         minute = min(int(self._minutes_since_open(local)) + 1, self.session_minutes)
         return self.bands(minute)
 
+    def not_trading_reason(self, tick: Tick) -> Optional[str]:
+        """Why the strategy isn't trading the RTH session this tick is in; None outside
+        RTH or when it is trading."""
+        local = tick.t.astimezone(self.tz)
+        if not self._in_rth(local):
+            return None
+        s = self._current
+        if s is None or s.day != local.date():
+            return "no session"
+        return self._skip_reason(tick)
+
     def _due_checkpoint(self, local: datetime) -> Optional[int]:
         since_open = self._minutes_since_open(local)
         due = None
