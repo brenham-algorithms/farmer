@@ -1,7 +1,7 @@
 import json
 import logging
 from datetime import datetime
-from typing import Callable
+from typing import Callable, Optional, Union
 
 import redis
 
@@ -10,6 +10,21 @@ from core.protocols import Ticker
 from core.types import Tick
 
 from .state import TickerState
+
+
+def parse_trade(data: Union[str, bytes]) -> Optional[Tick]:
+    """A trade the distributor published on ticks:{contract_id}; None for
+    non-standard trades (type > 1)."""
+    trade = json.loads(data)
+    if trade["type"] > 1:
+        return None
+    return Tick(
+        t=datetime.fromisoformat(trade["timestamp"].replace("Z", "+00:00")),
+        price=trade["price"],
+        size=trade["volume"],
+        side="B" if trade["type"] == 0 else "A",
+        symbol=trade["symbolId"],
+    )
 
 
 class RedisTicker(Ticker):
@@ -58,22 +73,9 @@ class RedisTicker(Ticker):
                     continue
 
                 try:
-                    trade = json.loads(message["data"])
-
-                    # Ignore non-standard trades
-                    if trade["type"] > 1:
+                    tick = parse_trade(message["data"])
+                    if tick is None:
                         continue
-
-                    tick = Tick(
-                        t=datetime.fromisoformat(
-                            trade["timestamp"].replace("Z", "+00:00")
-                        ),
-                        price=trade["price"],
-                        size=trade["volume"],
-                        side="B" if trade["type"] == 0 else "A",
-                        symbol=trade["symbolId"],
-                    )
-
                     self.handler(tick, self.logger, self.state)
 
                 except Exception as e:

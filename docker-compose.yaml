@@ -175,6 +175,19 @@ services:
     <<: *farmer
     command: ["--name", "mnq_wick_reversal", "--level", "info"]
 
+  # The coach: noise-area context and farmer-signal setups as alerts on Redis
+  # channel coach:alerts (run coach_client.py where you trade). It reads the
+  # coach: section of config.yaml and the farmer named in coach.noise.farmer.
+  coach:
+    <<: *farmer
+    entrypoint:
+      [
+        "python", "coach.py",
+        "--log-dir", "/app/data/logs",
+        "--alerts-dir", "/app/data/coach",
+      ]
+    command: ["--level", "info"]
+
 networks:
   farm:
 
