@@ -46,12 +46,16 @@ class FakeBands:
     def __init__(self, upper: float = 101.0, lower: float = 99.0) -> None:
         self.bands: Optional[Bands] = Bands(upper, lower, 100.0, 0.01)
         self.ticks: List[Tick] = []
+        self.reason: Optional[str] = None
 
     def update(self, tick: Tick) -> None:
         self.ticks.append(tick)
 
     def current_bands(self, tick: Tick) -> Optional[Bands]:
         return self.bands
+
+    def not_trading_reason(self, tick: Tick) -> Optional[str]:
+        return self.reason
 
 
 def feed(target: Any, prices: List[float], start_minute: int = 0) -> List[Alert]:
@@ -101,6 +105,22 @@ def test_noise_context_resets_outside_rth() -> None:
     assert ctx.state is None
 
 
+def test_noise_context_announces_a_skip_once_a_day() -> None:
+    source = FakeBands()
+    source.bands, source.reason = None, "date is in skip_dates"
+    ctx = NoiseContext(source, CoachNoiseParams(edge_points=0), "MNQ")
+    alerts = feed(ctx, [100.0, 100.0, 100.0, 100.0])
+    assert types(alerts) == ["context.skip"]
+    assert alerts[0].text == "MNQ noise area not trading today: date is in skip_dates."
+    assert alerts[0].data["reason"] == "date is in skip_dates"
+    # The next day says it again
+    next_day = OPEN + timedelta(days=1)
+    alerts = []
+    for i in range(3):
+        alerts += ctx.on_tick(tick(i, 100.0, next_day))
+    assert types(alerts) == ["context.skip"]
+
+
 def test_noise_area_current_bands() -> None:
     strategy = NoiseArea(
         LOG, [], NoiseAreaParams(tick_size=0.25, tick_value=0.5, lookback_days=2)
@@ -113,6 +133,22 @@ def test_noise_area_current_bands() -> None:
     bands = strategy.current_bands(tick(20, 100.0))
     assert bands is not None and bands.upper == pytest.approx(101.0)
     assert strategy.current_bands(tick(-60, 100.0)) is None  # Before RTH
+    assert strategy.not_trading_reason(tick(20, 100.0)) is None
+    assert strategy.not_trading_reason(tick(-60, 100.0)) is None
+
+
+def test_noise_area_not_trading_reason() -> None:
+    params = NoiseAreaParams(
+        tick_size=0.25, tick_value=0.5, lookback_days=2, skip_dates=["2026-06-10"]
+    )
+    strategy = NoiseArea(LOG, [], params)
+    for d in (date(2026, 6, 8), date(2026, 6, 9)):
+        start = datetime(d.year, d.month, d.day, 13, 30, tzinfo=timezone.utc)
+        for minute, price in ((0, 100.0), (15, 101.0), (389, 100.0)):
+            strategy.update(tick(minute, price, start))
+    strategy.update(tick(0, 100.0))
+    assert strategy.current_bands(tick(20, 100.0)) is None
+    assert strategy.not_trading_reason(tick(20, 100.0)) == "date is in skip_dates"
 
 
 # Setups
@@ -328,7 +364,17 @@ def test_build_coach_end_to_end(tmp_path: Path) -> None:
         coach.on_tick(tick(minute, price))
     coach.on_event(signal(entry=101.5, minute=22))
     alerts = [json.loads(m) for m in sent]
-    assert [a["type"] for a in alerts] == ["context.start", "setup.called"]
+    # The two warm-up sessions are fed live, not seeded, so they lack history
+    assert [a["type"] for a in alerts] == [
+        "context.skip",
+        "context.skip",
+        "context.start",
+        "setup.called",
+    ]
+    assert [a["data"]["reason"] for a in alerts[:2]] == [
+        "history has 0/2 sessions",
+        "history has 1/2 sessions",
+    ]
 
 
 def test_build_coach_rejects_a_missing_farmer() -> None:

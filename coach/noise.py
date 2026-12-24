@@ -4,6 +4,8 @@ code (seeded like the farmer), and what that allows:
   - inside: both directions;
   - above / below: the breakout direction only, unless fading the edge back inside;
   - at an edge (inside, within edge_points): a reversal zone back into the band.
+On a day the strategy doesn't trade (skip_dates, missing history, a contract change)
+it says so once, at the first RTH minute close.
 
 Judged on minute closes (the last trade of each minute), so a single trade through the
 band doesn't flip it, and a change of side needs confirm_minutes closes in a row.
@@ -11,10 +13,11 @@ Only during RTH on days the strategy trades.
 """
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import List, Optional, Protocol
 
 from api.models import CoachNoiseParams
+from core.session import trade_date
 from core.types import Tick
 from strategies.noise_area import Bands
 
@@ -25,6 +28,8 @@ class BandSource(Protocol):
     def update(self, tick: Tick) -> None: ...
 
     def current_bands(self, tick: Tick) -> Optional[Bands]: ...
+
+    def not_trading_reason(self, tick: Tick) -> Optional[str]: ...
 
 
 @dataclass
@@ -51,6 +56,7 @@ class NoiseContext:
         self._pending: Optional[str] = None
         self._pending_count = 0
         self._edge_armed = {"upper": True, "lower": True}
+        self._skip_announced: Optional[date] = None
 
     def on_tick(self, tick: Tick) -> List[Alert]:
         self.source.update(tick)
@@ -93,7 +99,7 @@ class NoiseContext:
             self.state = None
             self._pending, self._pending_count = None, 0
             self._edge_armed = {"upper": True, "lower": True}
-            return []
+            return self._skip(tick)
 
         price = tick.price
         side = self._side(price, bands)
@@ -133,6 +139,24 @@ class NoiseContext:
         if self.state.side == "inside":
             alerts += self._edges(tick, bands)
         return alerts
+
+    def _skip(self, tick: Tick) -> List[Alert]:
+        """A context.skip alert, once a day, when the strategy isn't trading RTH."""
+        reason = self.source.not_trading_reason(tick)
+        day = trade_date(tick.t)
+        if reason is None or self._skip_announced == day:
+            return []
+        self._skip_announced = day
+        return [
+            Alert(
+                type="context.skip",
+                t=tick.t,
+                text=f"{self.label} noise area not trading today: {reason}.",
+                speech="Noise area not trading today.",
+                symbol=tick.symbol,
+                data={"reason": reason, "price": tick.price},
+            )
+        ]
 
     def _change(self, tick: Tick, side: str, up: str, lo: str) -> Alert:
         if side == "above":
