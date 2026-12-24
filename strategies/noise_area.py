@@ -254,6 +254,23 @@ class NoiseArea:
             sigma=sigma,
         )
 
+    def update(self, tick: Tick) -> None:
+        """Feed a tick to the sessions without making decisions (for observers such as
+        the coach; check() does this itself)."""
+        self._on_price(tick.t, tick.price, tick.price, tick.size, tick.symbol)
+
+    def current_bands(self, tick: Tick) -> Optional[Bands]:
+        """The noise area for the minute this tick is in; None outside RTH or on a day
+        the strategy doesn't trade."""
+        local = tick.t.astimezone(self.tz)
+        s = self._current
+        if s is None or s.day != local.date() or not self._in_rth(local):
+            return None
+        if self._skip_reason(tick) is not None:
+            return None
+        minute = min(int(self._minutes_since_open(local)) + 1, self.session_minutes)
+        return self.bands(minute)
+
     def _due_checkpoint(self, local: datetime) -> Optional[int]:
         since_open = self._minutes_since_open(local)
         due = None

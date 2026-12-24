@@ -1068,5 +1068,45 @@ class CoachSizing(BaseModel):
     size_up_below: float = 0.8
 
 
+class CoachNoiseParams(BaseModel):
+    """Where price is against the noise area, from the noise_area farmer's config."""
+
+    farmer: str = "mnq_noise_area"  # Its data source, seeding and params are used
+    # A side change counts after this many consecutive minute closes on the new side
+    confirm_minutes: int = 1
+    # Inside the band within this many points of an edge: "at the edge"
+    edge_points: float = 10.0
+
+
+class CoachSignalParams(BaseModel):
+    """Farmer signals followed as setups."""
+
+    farmers: List[str] = ["mnq_noise_area"]
+    working_points: float = 20.0  # In its favor by this much: working
+    stall_minutes: int = 15  # Not working after this long: stalling
+
+
+class CoachVolatilityParams(BaseModel):
+    """ATR of bar_minutes bars against its median at the same time of day."""
+
+    bar_minutes: int = 5
+    period: int = 14
+    min_days: int = 5  # Days of history at a time of day before comparing
+
+
+AlertDelivery = Literal["speak", "notify", "off"]
+
+
+class CoachAlertParams(BaseModel):
+    # By alert type (e.g. "setup.stalling", "context.edge"), or by its group
+    # ("setup", "context"); anything not listed uses default
+    delivery: dict = {}
+    default: AlertDelivery = "speak"
+
+
 class CoachSettings(BaseModel):
     sizing: CoachSizing = CoachSizing()
+    noise: CoachNoiseParams = CoachNoiseParams()
+    signals: CoachSignalParams = CoachSignalParams()
+    volatility: CoachVolatilityParams = CoachVolatilityParams()
+    alerts: CoachAlertParams = CoachAlertParams()
