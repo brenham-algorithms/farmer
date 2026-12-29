@@ -363,7 +363,10 @@ def test_build_coach_end_to_end(tmp_path: Path) -> None:
     for minute, price in ((0, 100.0), (20, 100.0), (21, 100.0)):
         coach.on_tick(tick(minute, price))
     coach.on_event(signal(entry=101.5, minute=22))
-    alerts = [json.loads(m) for m in sent]
+    every = [json.loads(m) for m in sent]
+    # The zone tracker lists zones each day (none here: too little history)
+    assert "zones.list" in [a["type"] for a in every]
+    alerts = [a for a in every if a["type"].split(".")[0] in ("context", "setup")]
     # The two warm-up sessions are fed live, not seeded, so they lack history
     assert [a["type"] for a in alerts] == [
         "context.skip",

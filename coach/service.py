@@ -23,10 +23,13 @@ from strategies.noise_area import NoiseArea
 from tickers import TickerState, parse_trade
 
 from .alerts import Alert, AlertSink, Publisher
+from .candles import MinuteCandles
+from .levels import MovingLevels
 from .noise import NoiseContext
 from .setups import SetupTracker
 from .sizing import sizing_hint
 from .volatility import Volatility
+from .zone_tracker import ZoneTracker
 
 
 class Coach:
@@ -37,12 +40,16 @@ class Coach:
         volatility: Volatility,
         sink: AlertSink,
         logger: logging.Logger,
+        zones: Optional[ZoneTracker] = None,
+        levels: Optional[MovingLevels] = None,
     ) -> None:
         self.noise = noise
         self.tracker = tracker
         self.volatility = volatility
         self.sink = sink
         self.logger = logger
+        self.zones = zones
+        self.levels = levels
 
     def _emit(self, alerts: List[Alert]) -> None:
         for alert in alerts:
@@ -52,6 +59,10 @@ class Coach:
         alerts = self.noise.on_tick(tick)
         self.volatility.on_tick(tick)
         alerts += self.tracker.on_tick(tick)
+        if self.zones is not None:
+            alerts += self.zones.on_tick(tick)
+        if self.levels is not None:
+            alerts += self.levels.on_tick(tick)
         self._emit(alerts)
 
     def on_event(self, event: Dict[str, Any]) -> None:
@@ -89,9 +100,8 @@ def build_coach(
         candles = build_aggregator(conf, logger).get_candles()
     strategy = NoiseArea(logger, candles, params)
     volatility = Volatility(settings.volatility, candles)
-    noise = NoiseContext(
-        strategy, settings.noise, _label(conf.ticker_params.data_source.contract_id)
-    )
+    label = _label(conf.ticker_params.data_source.contract_id)
+    noise = NoiseContext(strategy, settings.noise, label)
 
     def hint(t: Any) -> Optional[str]:
         now = volatility.now(t)
@@ -99,9 +109,21 @@ def build_coach(
             return None
         return sizing_hint(now[0], now[1], settings.sizing).text
 
+    def atr(t: Any) -> Optional[float]:
+        now = volatility.now(t)
+        return None if now is None else now[0]
+
     tracker = SetupTracker(settings.signals, noise, name, hint)
+    zones = ZoneTracker(
+        settings.zones,
+        MinuteCandles(candles, settings.zones.lookback_days),
+        noise,
+        atr,
+        label,
+    )
+    levels = MovingLevels(settings.levels, candles, label)
     sink = AlertSink(settings.alerts, logger, publisher, alerts_dir)
-    return Coach(noise, tracker, volatility, sink, logger)
+    return Coach(noise, tracker, volatility, sink, logger, zones, levels)
 
 
 def run(
