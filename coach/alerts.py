@@ -46,10 +46,18 @@ class Alert:
         return json.dumps(d, default=str)
 
 
+# Used when the config doesn't set a type or its group: the zones list is long to
+# hear, and the moving levels are untested
+DEFAULT_DELIVERY = {"zones.list": "notify", "level": "notify"}
+
+
 def delivery_for(params: CoachAlertParams, alert_type: str) -> str:
     group = alert_type.split(".", 1)[0]
-    value = params.delivery.get(alert_type, params.delivery.get(group))
-    return str(value) if value is not None else params.default
+    for table in (params.delivery, DEFAULT_DELIVERY):
+        value = table.get(alert_type, table.get(group))
+        if value is not None:
+            return str(value)
+    return params.default
 
 
 class AlertSink:

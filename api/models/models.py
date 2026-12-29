@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta
-from typing import List, Literal, Optional, Union
+from typing import Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel
 
@@ -1094,12 +1094,58 @@ class CoachVolatilityParams(BaseModel):
     min_days: int = 5  # Days of history at a time of day before comparing
 
 
+class CoachZoneParams(BaseModel):
+    """Support/resistance zones from clusters of price reactions on several timeframes."""
+
+    # Timeframe (minutes; 1440 = daily, by trade date) -> weight of its reactions
+    timeframes: Dict[int, float] = {5: 1.0, 15: 2.0, 60: 4.0, 240: 8.0, 1440: 12.0}
+    pivot_bars: int = 2  # A swing high/low beats this many bars on each side
+    move_bars: int = 6  # Bars after a reaction over which its move away is measured
+    atr_period: int = 14  # Per timeframe, for the move and the retest tolerance
+    max_move_atr: float = 3.0  # Cap on a reaction's move away, in ATRs
+    half_life_days: float = 7.0  # Recency decay of reaction weights
+    sweep_bonus: float = 1.5  # Traded through a level and closed back
+    retest_bonus: float = 1.5  # Broke a level, came back to it and held
+    flip_bonus: float = 1.25  # The zone has both high and low reactions
+    level_weight: float = 4.0  # Prior day high/low/close, overnight and opening range
+    kernel_points: float = 6.0  # Price smoothing of the reaction density
+    min_width: float = 10.0
+    max_width: float = 50.0
+    range_pct: float = 0.03  # Zones are looked for within this far of price
+    # Only zones with a retest (a level broken, revisited and held) are reported:
+    # the only kind that beat random bands in 2024, 2025 and 2026 (coach/eval_zones.py)
+    require_retest: bool = True
+
+    # The live tracker
+    lookback_days: int = 30  # Candle history the zones are built from
+    rebuild_minutes: int = 5
+    zones_per_side: int = 3  # Nearest strong zones tracked below and above price
+    approach_atr: float = 0.5  # "Approaching" within this many 5-minute ATRs
+    approach_points: float = 10.0  # ... or this many points when there's no ATR yet
+    # Held: this far beyond the near edge; failed: this far beyond the far edge
+    # (the outcome the zones were tested on)
+    target_points: float = 20.0
+
+
+class CoachLevelParams(BaseModel):
+    """Moving levels (untested): RTH VWAP bands and the 1-minute EMA in a trend."""
+
+    vwap_bands: List[float] = [2.0, 3.0]  # Standard deviations
+    vwap_min_minutes: int = 15  # After the open, before the bands mean anything
+    ema_period: int = 200
+    ema_trend_minutes: int = 30  # Closes all on one side of the EMA for this long
+    ema_slope_minutes: int = 20  # ... with the EMA higher (lower) than this long ago
+    ema_touch_points: float = 2.0
+    rearm_points: float = 15.0  # Move away this far before the same level alerts again
+
+
 AlertDelivery = Literal["speak", "notify", "off"]
 
 
 class CoachAlertParams(BaseModel):
     # By alert type (e.g. "setup.stalling", "context.edge"), or by its group
     # ("setup", "context"); anything not listed uses default
+    # (built-in defaults: zones.list and level alerts are notify)
     delivery: dict = {}
     default: AlertDelivery = "speak"
 
@@ -1109,4 +1155,6 @@ class CoachSettings(BaseModel):
     noise: CoachNoiseParams = CoachNoiseParams()
     signals: CoachSignalParams = CoachSignalParams()
     volatility: CoachVolatilityParams = CoachVolatilityParams()
+    zones: CoachZoneParams = CoachZoneParams()
+    levels: CoachLevelParams = CoachLevelParams()
     alerts: CoachAlertParams = CoachAlertParams()
