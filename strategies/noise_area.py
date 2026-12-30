@@ -271,6 +271,17 @@ class NoiseArea:
         minute = min(int(self._minutes_since_open(local)) + 1, self.session_minutes)
         return self.bands(minute)
 
+    def checkpoint_number(self, tick: Tick) -> Optional[int]:
+        """1 for the first checkpoint, 2 for the next...: the checkpoint at the end of
+        the minute this tick is in; None if that minute doesn't end at one."""
+        local = tick.t.astimezone(self.tz)
+        if not self._in_rth(local):
+            return None
+        minute = int(self._minutes_since_open(local)) + 1
+        if minute not in self.checkpoints:
+            return None
+        return self.checkpoints.index(minute) + 1
+
     def not_trading_reason(self, tick: Tick) -> Optional[str]:
         """Why the strategy isn't trading the RTH session this tick is in; None outside
         RTH or when it is trading."""
