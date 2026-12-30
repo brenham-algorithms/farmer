@@ -173,13 +173,18 @@ class ZoneTracker:
         if self._listed and not new:
             return []
         self._listed = True
-        return [self._list_alert(tick, below, above, price)]
+        return [self._list_alert(tick, below, above, price, new)]
 
     def _new_id(self, now: datetime) -> str:
         return f"zone-{now.strftime('%Y%m%d%H%M')}-{next(self._ids)}"
 
     def _list_alert(
-        self, tick: Tick, below: List[Zone], above: List[Zone], price: float
+        self,
+        tick: Tick,
+        below: List[Zone],
+        above: List[Zone],
+        price: float,
+        new: List[Zone],
     ) -> Alert:
         def side(zones: List[Zone]) -> str:
             return "; ".join(z.describe() for z in zones) if zones else "none nearby"
@@ -196,8 +201,9 @@ class ZoneTracker:
             symbol=tick.symbol,
             data={
                 "price": price,
-                "support": [_zone_data(z) for z in below],
-                "resistance": [_zone_data(z) for z in above],
+                # new: not in an earlier zones.list today
+                "support": [{**_zone_data(z), "new": z in new} for z in below],
+                "resistance": [{**_zone_data(z), "new": z in new} for z in above],
             },
         )
 
