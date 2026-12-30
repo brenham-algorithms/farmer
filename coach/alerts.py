@@ -47,8 +47,12 @@ class Alert:
 
 
 # Used when the config doesn't set a type or its group: the zones list is long to
-# hear, and the moving levels are untested
-DEFAULT_DELIVERY = {"zones.list": "notify", "level": "notify"}
+# hear, the moving levels are untested, and the bands repeat every checkpoint
+DEFAULT_DELIVERY = {
+    "zones.list": "notify",
+    "level": "notify",
+    "context.bands": "notify",
+}
 
 
 def delivery_for(params: CoachAlertParams, alert_type: str) -> str:

@@ -4,6 +4,10 @@ code (seeded like the farmer), and what that allows:
   - inside: both directions;
   - above / below: the breakout direction only, unless fading the edge back inside;
   - at an edge (inside, within edge_points): a reversal zone back into the band.
+The bands widen through the day (sigma is the average move from the open at each
+minute), so the first minute's bands in context.start are narrow. Each of the
+farmer's checkpoints repeats the bands: the first, where the farmer can first trade,
+as context.checkpoint, the later ones as context.bands.
 On a day the strategy doesn't trade (skip_dates, missing history, a contract change)
 it says so once, at the first RTH minute close.
 
@@ -13,8 +17,9 @@ Only during RTH on days the strategy trades.
 """
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import List, Optional, Protocol
+from zoneinfo import ZoneInfo
 
 from api.models import CoachNoiseParams
 from core.session import trade_date
@@ -23,6 +28,9 @@ from strategies.noise_area import Bands
 
 from .alerts import Alert
 
+CT = ZoneInfo("America/Chicago")
+ALLOWS = {"inside": "both directions", "above": "longs only", "below": "shorts only"}
+
 
 class BandSource(Protocol):
     def update(self, tick: Tick) -> None: ...
@@ -30,6 +38,8 @@ class BandSource(Protocol):
     def current_bands(self, tick: Tick) -> Optional[Bands]: ...
 
     def not_trading_reason(self, tick: Tick) -> Optional[str]: ...
+
+    def checkpoint_number(self, tick: Tick) -> Optional[int]: ...
 
 
 @dataclass
@@ -104,25 +114,22 @@ class NoiseContext:
         price = tick.price
         side = self._side(price, bands)
         up, lo = f"{bands.upper:.2f}", f"{bands.lower:.2f}"
+        alerts: List[Alert] = []
         if self.state is None:
             self.state = NoiseState(side, bands, price)
-            allows = {
-                "inside": "both directions",
-                "above": "longs only",
-                "below": "shorts only",
-            }[side]
-            return [
+            allows = ALLOWS[side]
+            alerts.append(
                 self._alert(
                     "start",
                     tick,
                     f"{self.label} noise area: upper {up}, lower {lo}. Price {price} "
-                    f"is {side}: {allows}.",
+                    f"is {side}: {allows}. The bands widen through the day.",
                     f"Noise area set. Price is {side}: {allows}.",
                 )
-            ]
+            )
+            return alerts + self._checkpoint(tick, up, lo)
 
         self.state.bands, self.state.price = bands, price
-        alerts: List[Alert] = []
         if side != self.state.side:
             if side == self._pending:
                 self._pending_count += 1
@@ -138,7 +145,40 @@ class NoiseContext:
 
         if self.state.side == "inside":
             alerts += self._edges(tick, bands)
-        return alerts
+        return alerts + self._checkpoint(tick, up, lo)
+
+    def _checkpoint(self, tick: Tick, up: str, lo: str) -> List[Alert]:
+        """The bands at a farmer checkpoint, judged on its minute close."""
+        number = self.source.checkpoint_number(tick)
+        if number is None:
+            return []
+        assert self.state is not None
+        side, price = self.state.side, tick.price
+        at = (
+            tick.t.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        ).astimezone(CT)
+        when = f"{at.hour % 12 or 12}:{at.minute:02d}"
+        allows = ALLOWS[side]
+        if number == 1:
+            return [
+                self._alert(
+                    "checkpoint",
+                    tick,
+                    f"{self.label} noise area at the {when} checkpoint, the first the "
+                    f"farmer trades: upper {up}, lower {lo}. Price {price} is {side}: "
+                    f"{allows}.",
+                    f"First noise checkpoint. Price is {side}: {allows}.",
+                )
+            ]
+        return [
+            self._alert(
+                "bands",
+                tick,
+                f"{self.label} noise area at {when}: upper {up}, lower {lo}. Price "
+                f"{price} is {side}.",
+                f"Noise bands updated. Price is {side}.",
+            )
+        ]
 
     def _skip(self, tick: Tick) -> List[Alert]:
         """A context.skip alert, once a day, when the strategy isn't trading RTH."""

@@ -47,9 +47,15 @@ class FakeBands:
         self.bands: Optional[Bands] = Bands(upper, lower, 100.0, 0.01)
         self.ticks: List[Tick] = []
         self.reason: Optional[str] = None
+        # Checkpoint number by the minute (after OPEN) it ends at
+        self.checkpoints: Dict[int, int] = {}
 
     def update(self, tick: Tick) -> None:
         self.ticks.append(tick)
+
+    def checkpoint_number(self, tick: Tick) -> Optional[int]:
+        minute = int((tick.t - OPEN).total_seconds() // 60) + 1
+        return self.checkpoints.get(minute)
 
     def current_bands(self, tick: Tick) -> Optional[Bands]:
         return self.bands
@@ -119,6 +125,42 @@ def test_noise_context_announces_a_skip_once_a_day() -> None:
     for i in range(3):
         alerts += ctx.on_tick(tick(i, 100.0, next_day))
     assert types(alerts) == ["context.skip"]
+
+
+def test_noise_context_repeats_the_bands_at_checkpoints() -> None:
+    source = FakeBands()
+    source.checkpoints = {3: 1, 5: 2}
+    ctx = NoiseContext(source, CoachNoiseParams(edge_points=0), "MNQ")
+    alerts = feed(ctx, [100.0, 100.0, 100.5, 100.0, 101.5, 101.6])
+    # The minute ending 8:33 closes at 100.5 (the first checkpoint); the one ending
+    # 8:35 closes above the band (a side change, then the next checkpoint)
+    assert types(alerts) == [
+        "context.start",
+        "context.checkpoint",
+        "context.above",
+        "context.bands",
+    ]
+    assert "widen through the day" in alerts[0].text
+    first = alerts[1]
+    assert first.text == (
+        "MNQ noise area at the 8:33 checkpoint, the first the farmer trades: upper "
+        "101.00, lower 99.00. Price 100.5 is inside: both directions."
+    )
+    assert first.speech == "First noise checkpoint. Price is inside: both directions."
+    assert alerts[3].text == (
+        "MNQ noise area at 8:35: upper 101.00, lower 99.00. Price 101.5 is above."
+    )
+    assert delivery_for(CoachAlertParams(), "context.checkpoint") == "speak"
+    assert delivery_for(CoachAlertParams(), "context.bands") == "notify"
+
+
+def test_noise_area_checkpoint_number() -> None:
+    strategy = NoiseArea(LOG, [], NoiseAreaParams(tick_size=0.25, tick_value=0.5))
+    # The first checkpoint is 9:00 CT: the minute 8:59-9:00, 30 minutes after OPEN
+    assert strategy.checkpoint_number(tick(29.9, 100.0)) == 1
+    assert strategy.checkpoint_number(tick(30.1, 100.0)) is None
+    assert strategy.checkpoint_number(tick(59.5, 100.0)) == 2
+    assert strategy.checkpoint_number(tick(-60.5, 100.0)) is None  # Before RTH
 
 
 def test_noise_area_current_bands() -> None:
