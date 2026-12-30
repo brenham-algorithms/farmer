@@ -158,6 +158,24 @@ def test_a_rebuilt_zone_keeps_its_statuses() -> None:
     assert types(alerts) == ["zones.list", "zone.approaching"]
 
 
+def test_zones_list_marks_new_zones() -> None:
+    built = [SUPPORT, RESISTANCE]
+    tr = ZoneTracker(
+        CoachZoneParams(),
+        MinuteCandles([], keep_days=30),
+        build=lambda df, now, p: list(built),
+    )
+    first = feed(tr, [(0, 130), (1, 130)])
+    assert [z["new"] for z in first[0].data["support"]] == [True]
+    assert [z["new"] for z in first[0].data["resistance"]] == [True]
+    built.append(Zone(80.0, 90.0, 9.0, [Reaction(85, OPEN, "low", 60, "retest", 9.0)]))
+    later = [a for a in feed(tr, [(5, 130), (6, 130)]) if a.type == "zones.list"]
+    assert [(z["low"], z["new"]) for z in later[0].data["support"]] == [
+        (100.0, False),
+        (80.0, True),
+    ]
+
+
 def test_resistance_is_a_short_zone() -> None:
     tr = tracker()
     alerts = feed(tr, [(0, 130), (1, 130), (2, 151)])

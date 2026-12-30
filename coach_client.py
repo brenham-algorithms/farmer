@@ -91,6 +91,40 @@ class Speaker:
                 print(f"(speech failed: {e})", file=sys.stderr)
 
 
+RED, GREEN, DIM = "\033[31m", "\033[32m", "\033[2m"
+
+
+def zone_ladder(data: dict) -> Optional[List[str]]:
+    """A zones.list as a price ladder: resistance above price, support below, nearest
+    zones next to price, with the distance to each zone's near edge. None if the
+    alert has no zone data (an older server)."""
+    price = data.get("price")
+    if price is None or "support" not in data or "resistance" not in data:
+        return None
+
+    def row(name: str, z: dict, color: str, distance: float) -> str:
+        new = " NEW" if z.get("new") else ""
+        reasons = " · ".join(z.get("reasons", []))
+        return (
+            f"  {color}{name:<3} {z['low']:.2f}-{z['high']:.2f}{RESET} "
+            f"{distance:+7.1f}{new}  {DIM}{reasons}{RESET}"
+        )
+
+    above = sorted(data["resistance"], key=lambda z: z["low"])
+    below = sorted(data["support"], key=lambda z: -z["high"])
+    lines = [
+        row(f"R{i}", z, RED, z["low"] - price)
+        for i, z in reversed(list(enumerate(above, 1)))
+    ]
+    if not above:
+        lines.append(f"  {DIM}no resistance nearby{RESET}")
+    lines.append(f"  --- price {price:.2f} ---")
+    lines += [row(f"S{i}", z, GREEN, z["high"] - price) for i, z in enumerate(below, 1)]
+    if not below:
+        lines.append(f"  {DIM}no support nearby{RESET}")
+    return lines
+
+
 def show(alert: dict) -> None:
     t = datetime.fromisoformat(alert["t"].replace("Z", "+00:00"))
     local = t.astimezone().strftime("%H:%M:%S")
@@ -98,6 +132,12 @@ def show(alert: dict) -> None:
     color = COLORS.get(status)
     label = f"{color}[{alert['type']}]{RESET}" if color else f"[{alert['type']}]"
     bell = "\a" if alert.get("delivery") == "notify" else ""
+    ladder = zone_ladder(alert.get("data") or {}) if status == "list" else None
+    if ladder is not None:
+        symbol = alert["text"].split(" ", 1)[0]
+        print(f"{bell}{local} {label} {symbol} zones", flush=True)
+        print("\n".join(ladder), flush=True)
+        return
     print(f"{bell}{local} {label} {alert['text']}", flush=True)
 
 
